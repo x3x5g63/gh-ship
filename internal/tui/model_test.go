@@ -58,8 +58,39 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 		}
 	}
 
+	// Open Diff view via 'd', navigate files, open Review ('A') & Merge ('M') modals.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	drainModelCmds(t, m, cmd)
+	diffView := m.View()
+	if !m.prDiffOpen || !strings.Contains(diffView, "apple_pay_controller.js") || !strings.Contains(diffView, "files") {
+		t.Fatalf("expected PR diff view with changed files:\n%s", diffView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
+	overviewView := m.View()
+	if !strings.Contains(overviewView, "Apple Pay express checkout") {
+		t.Fatalf("expected PR overview description on 'p':\n%s", overviewView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if m.prDiffOpen {
+		t.Fatal("expected 'd' to toggle diff view closed")
+	}
+
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	reviewView := m.View()
+	if !m.reviewModalOpen || !strings.Contains(reviewView, "review #15") || !strings.Contains(reviewView, "Approve") {
+		t.Fatalf("expected review modal on 'A':\n%s", reviewView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'M'}})
+	mergeView := m.View()
+	if !m.mergeModalOpen || !strings.Contains(mergeView, "merge #15") || !strings.Contains(mergeView, "squash") {
+		t.Fatalf("expected merge modal on 'M':\n%s", mergeView)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
 	// Move to PR #14 (merged) via 'j', verify Post-Merge stage active and [t] switches to PR Checks.
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	if ctrl.SelectedPR != 14 || ctrl.PRStage != github.StagePostMerge {
 		t.Fatalf("expected PR #14 Post-Merge after j, got #%d stage=%s", ctrl.SelectedPR, ctrl.PRStage)
@@ -70,12 +101,12 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 		t.Fatalf("expected PR Checks after 't', got %s", ctrl.PRStage)
 	}
 
-	// Switch to Builds view via 'v' and move to failed build.
+	// Switch to Runs view via 'v' and move to failed run.
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
 	drainModelCmds(t, m, cmd)
 	wideView := m.View()
-	if !strings.Contains(wideView, "builds") || !strings.Contains(wideView, "build") {
-		t.Fatalf("builds view missing expected panels:\n%s", wideView)
+	if !strings.Contains(wideView, "runs") || !strings.Contains(wideView, "run") {
+		t.Fatalf("runs view missing expected panels:\n%s", wideView)
 	}
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
@@ -91,8 +122,8 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 		t.Fatal("expected tall mode on 'z'")
 	}
 	tallView := m.View()
-	if !strings.Contains(tallView, "show build") {
-		t.Fatal("expected [z] show build button in tall log mode")
+	if !strings.Contains(tallView, "show run") {
+		t.Fatal("expected [z] show run button in tall log mode")
 	}
 
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
@@ -125,7 +156,186 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
 	}
 	menuView := m.View()
-	if !strings.Contains(menuView, "storefront-api") || !strings.Contains(menuView, "gh-ship") || !strings.Contains(menuView, "builds") {
+	if !strings.Contains(menuView, "storefront-api") || !strings.Contains(menuView, "gh-ship") || !strings.Contains(menuView, "runs") {
 		t.Fatalf("expected filtered storefront-api composited over background TUI:\n%s", menuView)
+	}
+}
+
+func TestDiffNavigationAndInlineComments(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	m := NewModel(ctrl)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	drainModelCmds(t, m, ctrl.Init())
+
+	// Enter Diff view on PR #15: focuses 'files' panel ("steps") with file 0 selected.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	drainModelCmds(t, m, cmd)
+	if !m.prDiffOpen || m.focusPanel != "steps" || m.diffFileIdx != 0 {
+		t.Fatalf("expected diff view focused on files (idx=0), got open=%v focus=%q idx=%d", m.prDiffOpen, m.focusPanel, m.diffFileIdx)
+	}
+
+	// Arrow Down / j selects next file in 'files' panel without changing SelectedPR.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.diffFileIdx != 1 || ctrl.SelectedPR != 15 {
+		t.Fatalf("expected Down in files panel to move diffFileIdx to 1 on PR #15, got idx=%d pr=#%d", m.diffFileIdx, ctrl.SelectedPR)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyUp})
+	if m.diffFileIdx != 0 || ctrl.SelectedPR != 15 {
+		t.Fatalf("expected Up in files panel to move diffFileIdx back to 0 on PR #15, got idx=%d pr=#%d", m.diffFileIdx, ctrl.SelectedPR)
+	}
+
+	// Arrow Right enters the 'diff' panel ("log") and j moves cursor to a code line.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if m.focusPanel != "log" {
+		t.Fatalf("expected Right from files panel to focus diff (log), got %q", m.focusPanel)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	if m.diffCursorIdx != 2 {
+		t.Fatalf("expected diffCursorIdx=2 after two j presses, got %d", m.diffCursorIdx)
+	}
+
+	// Select a multi-line range with 'V' + 'j' and open inline comment modal with 'i'.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'V'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	modalView := m.View()
+	if !m.inlineModalOpen || !strings.Contains(modalView, "comment L") {
+		t.Fatalf("expected inline comment modal on 'i':\n%s", modalView)
+	}
+
+	// Switch to draft mode via Tab, type comment body, press Enter.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	for _, r := range "check nil session" {
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	diffWithDraft := m.View()
+	if !strings.Contains(diffWithDraft, "review(1)") || !strings.Contains(diffWithDraft, "check nil session") {
+		t.Fatalf("expected pending inline draft in diff view:\n%s", diffWithDraft)
+	}
+
+	// Open Review modal [A] (shows attached draft) and submit it.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	reviewView := m.View()
+	if !strings.Contains(reviewView, "1 inline comment(s) attached") {
+		t.Fatalf("expected inline comment badge in review modal:\n%s", reviewView)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainModelCmds(t, m, cmd)
+	if len(m.draftComments[15]) != 0 {
+		t.Fatalf("expected drafts cleared after submit, got %d", len(m.draftComments[15]))
+	}
+	afterSubmit := m.View()
+	if !strings.Contains(afterSubmit, "@mira") || !strings.Contains(afterSubmit, "check nil session") {
+		t.Fatalf("expected submitted inline comment rendered on diff:\n%s", afterSubmit)
+	}
+}
+
+func TestConflictResolutionModalFlow(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	m := NewModel(ctrl)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	drainModelCmds(t, m, m.Init())
+
+	// Select conflicting PR #13 and open Conflict modal via 'X'.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	if ctrl.SelectedPR != 13 {
+		t.Fatalf("expected SelectedPR=13, got #%d", ctrl.SelectedPR)
+	}
+
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'X'}})
+	setupView := m.View()
+	if !m.conflictModalOpen || !strings.Contains(setupView, "resolve conflicts #13") || !strings.Contains(setupView, "Merge origin/main") {
+		t.Fatalf("expected conflict setup modal:\n%s", setupView)
+	}
+
+	// Start isolated worktree merge resolution.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainModelCmds(t, m, cmd)
+	editorView := m.View()
+	if ctrl.ConflictSession == nil || !strings.Contains(editorView, "order_total.rb") || !strings.Contains(editorView, "<<<<<<< OURS") {
+		t.Fatalf("expected conflict editor modal with order_total.rb:\n%s", editorView)
+	}
+
+	// Resolve first file with Ours ('1'), move to second file ('j'), resolve with Theirs ('2').
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'1'}})
+	drainModelCmds(t, m, cmd)
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'2'}})
+	drainModelCmds(t, m, cmd)
+	readyView := m.View()
+	if !strings.Contains(readyView, "all files resolved") {
+		t.Fatalf("expected all files resolved state:\n%s", readyView)
+	}
+
+	// Trigger push confirmation guardrail via 'P', then confirm with Enter.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'P'}})
+	confirmView := m.View()
+	if !m.conflictModal.ConfirmPush || !strings.Contains(confirmView, "Confirm remote push for PR #13") {
+		t.Fatalf("expected push confirmation guardrail:\n%s", confirmView)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainModelCmds(t, m, cmd)
+	if m.conflictModalOpen || ctrl.ConflictSession != nil {
+		t.Fatalf("expected conflict modal closed and session cleaned up after push")
+	}
+	p13, _ := ctrl.SelectedPRPipeline()
+	if p13.PR.Mergeable != "MERGEABLE" {
+		t.Fatalf("expected PR #13 MERGEABLE after conflict push, got %q", p13.PR.Mergeable)
+	}
+}
+
+func TestRerunModalInPRsAndRunsViews(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	m := NewModel(ctrl)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	drainModelCmds(t, m, m.Init())
+
+	// In PRs view, select failing PR #13 and open [R] rerun confirmation modal.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	rerunView := m.View()
+	if !m.rerunModalOpen || !strings.Contains(rerunView, "rerun #13") || !strings.Contains(rerunView, "Rerun failed jobs") || !strings.Contains(rerunView, "Rerun all jobs") {
+		t.Fatalf("expected rerun confirmation modal in PRs view:\n%s", rerunView)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainModelCmds(t, m, cmd)
+	if m.rerunModalOpen {
+		t.Fatal("expected rerun modal closed after confirmation")
+	}
+	if p13, _ := ctrl.SelectedPRPipeline(); !github.IsActive(p13.Checks.State) {
+		t.Fatalf("expected PR #13 checks running after rerun confirm, got %q", p13.Checks.State)
+	}
+
+	// Switch to Runs view ('v'), advance to failed build, open [R] modal, switch to 'Rerun all jobs', confirm with 'y'.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	drainModelCmds(t, m, cmd)
+	for range len(ctrl.Builds) {
+		if b, ok := ctrl.SelectedBuild(); ok && b.State == "failure" {
+			break
+		}
+		_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		drainModelCmds(t, m, cmd)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyTab})
+	runsRerunView := m.View()
+	if !m.rerunModalOpen || !strings.Contains(runsRerunView, "confirm rerun all jobs") {
+		t.Fatalf("expected 'confirm rerun all jobs' in runs view rerun modal:\n%s", runsRerunView)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'y'}})
+	drainModelCmds(t, m, cmd)
+	if b, _ := ctrl.SelectedBuild(); !github.IsActive(b.State) {
+		t.Fatalf("expected run build running after 'y' confirmation, got %q", b.State)
 	}
 }

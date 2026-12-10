@@ -105,11 +105,11 @@ func (c *Controller) filterBuilds() {
 	}
 	if key != c.SelectedKey {
 		c.SelectedKey = key
-		if c.View == ViewBuilds {
+		if c.View == ViewRuns {
 			c.clearJob()
 		}
 	}
-	if c.View == ViewBuilds {
+	if c.View == ViewRuns {
 		c.rebuildJobs()
 	}
 }
@@ -804,6 +804,13 @@ func (c *Controller) Show(asked, sha string) tea.Cmd {
 		c.prStagePinned = false
 		c.prExtraRuns = make(map[string][]github.Run)
 		c.prShaFetched = make(map[string]bool)
+		c.prFiles = make(map[int]cachedPRFiles)
+		c.prComments = make(map[int][]github.PRComment)
+		c.PRFilesLoading = false
+		c.PRFilesError = ""
+		c.PRMutating = false
+		c.CleanupConflictSession()
+		c.MergePolicy = github.RepoMergePolicy{}
 		c.prevPRMerged = make(map[int]bool)
 		c.prevPostMerge = make(map[int]string)
 		c.DefaultBranch = ""

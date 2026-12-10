@@ -55,6 +55,15 @@ const (
 	HitTogglePROpen
 	HitTogglePRMine
 	HitTogglePRRunning
+	HitTogglePRDiff
+	HitSelectDiffFile
+	HitSelectDiffLine
+	HitOpenInlineComment
+	HitToggleDiffRange
+	HitOpenReviewModal
+	HitOpenMergeModal
+	HitOpenConflictModal
+	HitOpenRerunModal
 )
 
 // Hitbox maps a screen rectangle to an action and optional payload.
@@ -67,13 +76,15 @@ type Hitbox struct {
 
 // LayoutRegions stores panel bounds for wheel scrolling and compact navigation.
 type LayoutRegions struct {
-	Wide        bool
-	BuildsRect  Rect
-	BuildRect   Rect
-	JobsRect    Rect
-	StepsRect   Rect
-	LogRect     Rect
-	LogBodyRect Rect
+	Wide          bool
+	BuildsRect    Rect
+	BuildRect     Rect
+	JobsRect      Rect
+	StepsRect     Rect
+	LogRect       Rect
+	LogBodyRect   Rect
+	DiffFilesRect Rect
+	DiffBodyRect  Rect
 }
 
 // LogDisplayRow represents one rendered line inside the log viewport.
@@ -123,8 +134,8 @@ func (m *Model) renderTopBar(width int, hits *[]Hitbox) string {
 		action HitAction
 	}
 	viewLabel := "prs"
-	if c.View == app.ViewBuilds {
-		viewLabel = "builds"
+	if c.View == app.ViewRuns {
+		viewLabel = "runs"
 	}
 
 	leftSegs := []segment{
@@ -211,8 +222,8 @@ func (m *Model) renderTopBar(width int, hits *[]Hitbox) string {
 
 func (m *Model) renderCompactTabs(width int, hits *[]Hitbox) string {
 	firstTab := "prs"
-	if m.ctrl.View == app.ViewBuilds {
-		firstTab = "builds"
+	if m.ctrl.View == app.ViewRuns {
+		firstTab = "runs"
 	}
 	tabs := []struct {
 		key, name, panel string
@@ -261,13 +272,13 @@ func (m *Model) renderBuildsPanel(rect Rect, hits *[]Hitbox) string {
 	baseBranch := c.BaseBranch()
 
 	if len(c.Builds) == 0 && !c.LastUpdated.IsZero() {
-		msg := "no builds match this filter"
+		msg := "no runs match this filter"
 		if c.RunningOnly && c.ActiveCount() == 0 {
 			msg = "nothing is running right now"
 		}
 		padTop := strings.Repeat("\n", max(0, innerH/2-1))
 		body := padTop + PadRight("  "+StyleDim.Render(TruncateText(msg, innerW-4)), innerW)
-		return RenderPanel("builds", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "builds", nil, body)
+		return RenderPanel("runs", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "builds", nil, body)
 	}
 
 	rowHeights := make([]int, len(c.Builds))
@@ -408,7 +419,7 @@ func (m *Model) renderBuildsPanel(rect Rect, hits *[]Hitbox) string {
 
 	endLine := min(len(allLines), m.buildsScroll+innerH)
 	visible := strings.Join(allLines[m.buildsScroll:endLine], "\n")
-	return RenderPanel("builds", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "builds", nil, visible)
+	return RenderPanel("runs", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "builds", nil, visible)
 }
 
 func (m *Model) headlineAndBasis() (headline, basis string, headColor lipgloss.TerminalColor) {
@@ -502,7 +513,7 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 	c := m.ctrl
 	build, ok := c.SelectedBuild()
 	if !ok {
-		return RenderPanel("build", "", "", ColorDim, rect.W, rect.H, false, nil, "")
+		return RenderPanel("run", "", "", ColorDim, rect.W, rect.H, false, nil, "")
 	}
 	base := c.BaseBranch()
 	var noteParts []string
@@ -560,7 +571,7 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 
 	lines := []string{row1, row2}
 	lines = append(lines, m.renderBuildMetricsRows(rect, build, basis, len(lines), true, hits)...)
-	return RenderPanel("build", note, corner, cornerColor, rect.W, rect.H, false, nil, strings.Join(lines, "\n"))
+	return RenderPanel("run", note, corner, cornerColor, rect.W, rect.H, false, nil, strings.Join(lines, "\n"))
 }
 
 func (m *Model) renderBuildMetricsRows(rect Rect, build github.Build, basis string, rowOffset int, showPrev bool, hits *[]Hitbox) []string {
@@ -604,7 +615,7 @@ func (m *Model) renderBuildMetricsRows(rect Rect, build github.Build, basis stri
 	if sparkVisible {
 		gap3 := max(2, innerW-lipgloss.Width(etaBar)-sparkW)
 		sparkX := rect.X + 1 + lipgloss.Width(etaBar) + gap3
-		if c.View == app.ViewBuilds {
+		if c.View == app.ViewRuns {
 			for i, pt := range c.History {
 				*hits = append(*hits, Hitbox{
 					Rect:   Rect{X: sparkX + i, Y: rect.Y + 1 + rowOffset, W: 1, H: 1},
@@ -696,7 +707,7 @@ func (m *Model) renderBuildMetricsRows(rect Rect, build github.Build, basis stri
 
 		btns := ""
 		var backBtn, goBtn string
-		if c.View == app.ViewBuilds {
+		if c.View == app.ViewRuns {
 			if came := c.CameFromTitle(); came != "" {
 				backBtn = RenderKeycap("B", "back to "+TruncateText(came, 18), false)
 			}
@@ -714,7 +725,7 @@ func (m *Model) renderBuildMetricsRows(rect Rect, build github.Build, basis stri
 		gap5 := max(1, innerW-lipgloss.Width(rowLeft)-lipgloss.Width(btns))
 		row5 := rowLeft + strings.Repeat(" ", gap5) + btns
 
-		if c.View == app.ViewBuilds {
+		if c.View == app.ViewRuns {
 			goX := rect.X + 1 + lipgloss.Width(rowLeft) + gap5
 			if backBtn != "" {
 				bw := lipgloss.Width(backBtn)
@@ -876,9 +887,18 @@ func (m *Model) renderLogPanel(rect Rect, hits *[]Hitbox) (string, int) {
 			}{RenderKeycap("e", failLbl, false), HitSelectFailure},
 		)
 	}
+	if scope, ok := c.CurrentRerunScope(); ok && scope.CanRerunFailed() {
+		actionItems = append(actionItems, struct {
+			text   string
+			action HitAction
+		}{RenderKeycap("R", "rerun", false), HitOpenRerunModal})
+	}
 	tallLbl := "tall log"
 	if m.tall {
-		tallLbl = "show build"
+		tallLbl = "show run"
+		if m.ctrl.View == app.ViewPRs {
+			tallLbl = "show pr"
+		}
 	}
 	actionItems = append(actionItems,
 		struct {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"strings"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -207,10 +208,10 @@ func (c *Controller) HasWaitingPostMerge() bool {
 	return false
 }
 
-// ToggleView switches between ViewPRs and ViewBuilds.
+// ToggleView switches between ViewPRs and ViewRuns.
 func (c *Controller) ToggleView() tea.Cmd {
 	if c.View == ViewPRs {
-		c.View = ViewBuilds
+		c.View = ViewRuns
 	} else {
 		c.View = ViewPRs
 	}
@@ -310,15 +311,28 @@ func (c *Controller) fetchPullRequests() tea.Cmd {
 	}
 	c.fetchingPRs = true
 	repo := c.Repo
-	path := fmt.Sprintf("repos/%s/pulls?state=all&sort=updated&direction=desc&per_page=30", repo)
-	etag, cachedBody := c.cachedFor(path)
+	owner, name, hasSlash := strings.Cut(repo, "/")
+	restPath := fmt.Sprintf("repos/%s/pulls?state=all&sort=updated&direction=desc&per_page=30", repo)
+	etag, cachedBody := c.cachedFor(restPath)
 	c.inFlight++
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		resp, err := c.client.Get(ctx, path, etag)
+		if hasSlash {
+			gqlResp, gqlErr := c.client.GraphQL(ctx, github.PRListGraphQLQuery, map[string]any{
+				"owner": owner,
+				"name":  name,
+			})
+			if gqlErr == nil {
+				if prs, policy, parseErr := github.ParsePRListGraphQL(gqlResp.Body); parseErr == nil {
+					return prsMsg{repo: repo, prs: prs, policy: policy, hasPolicy: true}
+				}
+			}
+		}
+
+		resp, err := c.client.Get(ctx, restPath, etag)
 		if err != nil {
-			return prsMsg{repo: repo, path: path, err: err}
+			return prsMsg{repo: repo, path: restPath, err: err}
 		}
 		body := resp.Body
 		if resp.NotModified {
@@ -326,9 +340,208 @@ func (c *Controller) fetchPullRequests() tea.Cmd {
 		}
 		prs, parseErr := github.ParsePullRequests(body)
 		if parseErr != nil {
-			return prsMsg{repo: repo, path: path, err: parseErr}
+			return prsMsg{repo: repo, path: restPath, err: parseErr}
 		}
-		return prsMsg{repo: repo, path: path, resp: resp, prs: prs}
+		return prsMsg{repo: repo, path: restPath, resp: resp, prs: prs}
+	}
+}
+
+// ConsumeToast returns and clears any pending one-shot status toast emitted by controller mutations.
+func (c *Controller) ConsumeToast() string {
+	msg := c.pendingToast
+	c.pendingToast = ""
+	return msg
+}
+
+// PRFiles returns cached changed files for prNum if matching its current head SHA.
+func (c *Controller) PRFiles(prNum int) ([]github.PRFile, bool) {
+	cached, ok := c.prFiles[prNum]
+	if !ok {
+		return nil, false
+	}
+	for _, p := range c.AllPRs {
+		if p.Number == prNum && p.HeadSHA != "" && cached.headSHA != p.HeadSHA {
+			return nil, false
+		}
+	}
+	return cached.files, true
+}
+
+// PRComments returns cached inline diff comments for prNum.
+func (c *Controller) PRComments(prNum int) []github.PRComment {
+	return c.prComments[prNum]
+}
+
+// FetchPRFiles loads changed files and inline comments for prNum unless already cached.
+func (c *Controller) FetchPRFiles(prNum int) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 {
+		return nil
+	}
+	var cmds []tea.Cmd
+	if c.prComments[prNum] == nil {
+		cmds = append(cmds, c.fetchPRComments(prNum))
+	}
+	if _, ok := c.PRFiles(prNum); ok {
+		return tea.Batch(cmds...)
+	}
+	headSHA := ""
+	for _, p := range c.AllPRs {
+		if p.Number == prNum {
+			headSHA = p.HeadSHA
+			break
+		}
+	}
+	c.PRFilesLoading = true
+	c.PRFilesError = ""
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/files?per_page=100", repo, prNum)
+	c.inFlight++
+	cmds = append(cmds, func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp, err := c.client.Get(ctx, path, "")
+		if err != nil {
+			return prFilesMsg{repo: repo, prNum: prNum, headSHA: headSHA, err: err}
+		}
+		files, parseErr := github.ParsePRFiles(resp.Body)
+		if parseErr != nil {
+			return prFilesMsg{repo: repo, prNum: prNum, headSHA: headSHA, err: parseErr}
+		}
+		return prFilesMsg{repo: repo, prNum: prNum, headSHA: headSHA, files: files}
+	})
+	return tea.Batch(cmds...)
+}
+
+func (c *Controller) fetchPRComments(prNum int) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 {
+		return nil
+	}
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/comments?per_page=100", repo, prNum)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		resp, err := c.client.Get(ctx, path, "")
+		if err != nil {
+			return prCommentsMsg{repo: repo, prNum: prNum}
+		}
+		comments, parseErr := github.ParsePRComments(resp.Body)
+		if parseErr != nil {
+			return prCommentsMsg{repo: repo, prNum: prNum}
+		}
+		return prCommentsMsg{repo: repo, prNum: prNum, comments: comments}
+	}
+}
+
+func commentAPIPayload(c github.PRComment) map[string]any {
+	side := c.Side
+	if side == "" {
+		side = "RIGHT"
+	}
+	item := map[string]any{
+		"path": c.Path,
+		"side": side,
+		"line": c.Line,
+		"body": c.Body,
+	}
+	if c.StartLine > 0 && c.StartLine != c.Line {
+		startSide := c.StartSide
+		if startSide == "" {
+			startSide = side
+		}
+		item["start_line"] = c.StartLine
+		item["start_side"] = startSide
+	}
+	return item
+}
+
+// SubmitReview posts an APPROVE, REQUEST_CHANGES, or COMMENT review (with optional inline comments) on prNum.
+func (c *Controller) SubmitReview(prNum int, event, body string, inline []github.PRComment) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/reviews", repo, prNum)
+	payload := map[string]any{"event": event}
+	if strings.TrimSpace(body) != "" {
+		payload["body"] = strings.TrimSpace(body)
+	}
+	if len(inline) > 0 {
+		items := make([]map[string]any, 0, len(inline))
+		for _, ic := range inline {
+			items = append(items, commentAPIPayload(ic))
+		}
+		payload["comments"] = items
+	}
+	toast := fmt.Sprintf("submitted %s on PR #%d", strings.ToLower(strings.ReplaceAll(event, "_", " ")), prNum)
+	if len(inline) > 0 {
+		toast += fmt.Sprintf(" (%d inline)", len(inline))
+	}
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.Post(ctx, path, payload)
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           toast,
+			clearDrafts:     true,
+			refreshComments: len(inline) > 0,
+			err:             err,
+		}
+	}
+}
+
+// PostInlineComment immediately posts a single-line or multi-line inline diff comment on prNum.
+func (c *Controller) PostInlineComment(prNum int, commitID string, comment github.PRComment) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating || strings.TrimSpace(comment.Body) == "" {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/comments", repo, prNum)
+	payload := commentAPIPayload(comment)
+	if commitID != "" {
+		payload["commit_id"] = commitID
+	}
+	toast := fmt.Sprintf("commented on %s:%d", comment.Path, comment.Line)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.Post(ctx, path, payload)
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           toast,
+			refreshComments: true,
+			err:             err,
+		}
+	}
+}
+
+// MergePR merges prNum using the chosen method ("squash", "merge", or "rebase").
+func (c *Controller) MergePR(prNum int, method, commitTitle string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/merge", repo, prNum)
+	payload := map[string]any{"merge_method": method}
+	if strings.TrimSpace(commitTitle) != "" {
+		payload["commit_title"] = strings.TrimSpace(commitTitle)
+	}
+	toast := fmt.Sprintf("PR #%d merged (%s) — tracking post-merge", prNum, method)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+		defer cancel()
+		_, err := c.client.Put(ctx, path, payload)
+		return prMutationMsg{repo: repo, prNum: prNum, toast: toast, merged: true, err: err}
 	}
 }
 

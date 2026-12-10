@@ -8,14 +8,46 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
 const demoWebURL = "https://github.com/acme/storefront"
 
+type demoPRState struct {
+	number         int
+	title          string
+	body           string
+	state          string
+	draft          bool
+	author         string
+	headRef        string
+	headSHA        string
+	baseRef        string
+	merged         bool
+	mergedAt       string
+	mergeSHA       string
+	mergeable      string
+	reviewDecision string
+	additions      int
+	deletions      int
+	changedFiles   int
+	updatedAt      string
+}
+
+type demoRerun struct {
+	startedAt  time.Time
+	failedOnly bool
+}
+
 // DemoClient serves an offline simulated GitHub API for acme/storefront.
 type DemoClient struct {
-	origin time.Time
+	origin      time.Time
+	mu          sync.Mutex
+	prs         []demoPRState
+	comments    map[int][]PRComment
+	nextComment int64
+	reruns      map[int64]demoRerun
 }
 
 // NewDemoClient creates a DemoClient anchored at the given start time (defaults to now).
@@ -23,7 +55,74 @@ func NewDemoClient(started time.Time) *DemoClient {
 	if started.IsZero() {
 		started = time.Now().UTC()
 	}
-	return &DemoClient{origin: started.UTC().Truncate(time.Second)}
+	origin := started.UTC().Truncate(time.Second)
+	padSHA := func(short string) string {
+		return short + "0e7d91c5a3b8f6240d17c9e2ab45f3068"
+	}
+	isoAgo := func(sec int) string {
+		return demoISO(origin.Add(-time.Duration(sec) * time.Second))
+	}
+	prs := []demoPRState{
+		{
+			number: 15, title: "Add mobile Apple Pay button",
+			body:  "Adds Apple Pay express checkout button on mobile cart & checkout pages.\n\n- Renders Wallet button when `ApplePaySession.canMakePayments()` is true\n- Sends tokenized payment sheet payload to `CheckoutController#pay`",
+			state: "open", author: "mira", headRef: "apple-pay", headSHA: padSHA("9a2d5ef"), baseRef: "main",
+			mergeable: "MERGEABLE", reviewDecision: "REVIEW_REQUIRED", additions: 42, deletions: 8, changedFiles: 2,
+			updatedAt: isoAgo(75),
+		},
+		{
+			number: 14, title: "Add gift cards to checkout",
+			body:  "Supports applying gift card codes during checkout and tracks remaining balance.",
+			state: "closed", merged: true, author: "mira", headRef: "gift-cards", headSHA: padSHA("c07a3de"), baseRef: "main",
+			mergedAt: isoAgo(192), mergeSHA: padSHA("4f1c2ab"),
+			mergeable: "UNKNOWN", reviewDecision: "APPROVED", additions: 118, deletions: 24, changedFiles: 3,
+			updatedAt: isoAgo(192),
+		},
+		{
+			number: 13, title: "Show order totals with tax",
+			body:  "Computes VAT 21% line item and includes tax in order summary.\n\nNeeds conflict resolution against recent shipping cost rounding commit on `main`.",
+			state: "open", author: "tomas", headRef: "order-totals", headSHA: padSHA("b83e01d"), baseRef: "main",
+			mergeable: "CONFLICTING", reviewDecision: "CHANGES_REQUESTED", additions: 65, deletions: 19, changedFiles: 2,
+			updatedAt: isoAgo(26 * 60),
+		},
+		{
+			number: 11, title: "Bump rails from 8.1.1 to 8.1.2",
+			body:  "Bumps [rails](https://github.com/rails/rails) from 8.1.1 to 8.1.2.",
+			state: "closed", merged: true, author: "dependabot", headRef: "dependabot/bundler/rails-8.1.2", headSHA: padSHA("e2a94c7"), baseRef: "main",
+			mergedAt: isoAgo(59 * 60), mergeSHA: padSHA("0d7b3e9"),
+			mergeable: "UNKNOWN", reviewDecision: "APPROVED", additions: 4, deletions: 4, changedFiles: 1,
+			updatedAt: isoAgo(59 * 60),
+		},
+		{
+			number: 10, title: "Experimental GraphQL storefront API",
+			body:  "Draft spike for storefront GraphQL schema.",
+			state: "closed", author: "tomas", headRef: "graphql-api", headSHA: padSHA("dead001"), baseRef: "main",
+			mergeable: "CONFLICTING", reviewDecision: "REVIEW_REQUIRED", additions: 210, deletions: 12, changedFiles: 2,
+			updatedAt: isoAgo(160 * 60),
+		},
+	}
+	comments := map[int][]PRComment{
+		13: {
+			{
+				ID:        5001,
+				Path:      "app/models/order_total.rb",
+				Side:      "RIGHT",
+				Line:      16,
+				StartSide: "RIGHT",
+				StartLine: 14,
+				Author:    "mira",
+				Body:      "Should VAT apply to shipping as well or subtotal only?",
+				CreatedAt: isoAgo(15 * 60),
+			},
+		},
+	}
+	return &DemoClient{
+		origin:      origin,
+		prs:         prs,
+		comments:    comments,
+		nextComment: 5002,
+		reruns:      make(map[int64]demoRerun),
+	}
 }
 
 // Get simulates GitHub API responses for demo mode.
@@ -39,6 +138,232 @@ func (d *DemoClient) Get(ctx context.Context, path, _ string) (Response, error) 
 		StatusCode: http.StatusOK,
 		Body:       body,
 	}, nil
+}
+
+// Post simulates GitHub REST POST requests (reviews and inline comments) in demo mode.
+func (d *DemoClient) Post(ctx context.Context, path string, payload any) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	bare := strings.TrimLeft(strings.Split(path, "?")[0], "/")
+	parts := strings.Split(bare, "/")
+	// repos/{owner}/{repo}/pulls/{number}/reviews
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "reviews" {
+		num, _ := strconv.Atoi(parts[4])
+		raw, _ := json.Marshal(payload)
+		var req struct {
+			Event    string `json:"event"`
+			Comments []struct {
+				Path      string `json:"path"`
+				Side      string `json:"side"`
+				Line      int    `json:"line"`
+				StartSide string `json:"start_side"`
+				StartLine int    `json:"start_line"`
+				Body      string `json:"body"`
+			} `json:"comments"`
+		}
+		_ = json.Unmarshal(raw, &req)
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for i := range d.prs {
+			if d.prs[i].number == num {
+				switch req.Event {
+				case ReviewApprove:
+					d.prs[i].reviewDecision = "APPROVED"
+				case ReviewRequestChanges:
+					d.prs[i].reviewDecision = "CHANGES_REQUESTED"
+				}
+				now := demoISO(time.Now().UTC())
+				d.prs[i].updatedAt = now
+				for _, c := range req.Comments {
+					d.nextComment++
+					side := c.Side
+					if side == "" {
+						side = "RIGHT"
+					}
+					d.comments[num] = append(d.comments[num], PRComment{
+						ID:        d.nextComment,
+						Path:      c.Path,
+						Side:      side,
+						Line:      c.Line,
+						StartSide: c.StartSide,
+						StartLine: c.StartLine,
+						Author:    "mira",
+						Body:      c.Body,
+						CreatedAt: now,
+					})
+				}
+				return Response{StatusCode: http.StatusOK, Body: []byte(`{"id":1}`)}, nil
+			}
+		}
+		return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+	}
+	// repos/{owner}/{repo}/pulls/{number}/comments
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "comments" {
+		num, _ := strconv.Atoi(parts[4])
+		raw, _ := json.Marshal(payload)
+		var req struct {
+			Path      string `json:"path"`
+			Side      string `json:"side"`
+			Line      int    `json:"line"`
+			StartSide string `json:"start_side"`
+			StartLine int    `json:"start_line"`
+			Body      string `json:"body"`
+		}
+		_ = json.Unmarshal(raw, &req)
+
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.nextComment++
+		now := demoISO(time.Now().UTC())
+		side := req.Side
+		if side == "" {
+			side = "RIGHT"
+		}
+		d.comments[num] = append(d.comments[num], PRComment{
+			ID:        d.nextComment,
+			Path:      req.Path,
+			Side:      side,
+			Line:      req.Line,
+			StartSide: req.StartSide,
+			StartLine: req.StartLine,
+			Author:    "mira",
+			Body:      req.Body,
+			CreatedAt: now,
+		})
+		return Response{StatusCode: http.StatusOK, Body: []byte(fmt.Sprintf(`{"id":%d}`, d.nextComment))}, nil
+	}
+	// repos/{owner}/{repo}/actions/runs/{run_id}/rerun[-failed-jobs]
+	if len(parts) == 7 && parts[3] == "actions" && parts[4] == "runs" && (parts[6] == "rerun" || parts[6] == "rerun-failed-jobs") {
+		runID, err := strconv.ParseInt(parts[5], 10, 64)
+		if err != nil {
+			return Response{StatusCode: http.StatusBadRequest}, fmt.Errorf("invalid run id")
+		}
+		if b, ok := demoBuildOfRun(runID); !ok && runID != 8999 {
+			return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+		} else if ok && b.outcome == "running" {
+			return Response{StatusCode: http.StatusConflict}, fmt.Errorf("run %d is already running", runID)
+		}
+		d.mu.Lock()
+		if d.reruns == nil {
+			d.reruns = make(map[int64]demoRerun)
+		}
+		d.reruns[runID] = demoRerun{
+			startedAt:  time.Now().UTC(),
+			failedOnly: parts[6] == "rerun-failed-jobs",
+		}
+		d.mu.Unlock()
+		return Response{StatusCode: http.StatusCreated, Body: []byte(`{}`)}, nil
+	}
+	return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+}
+
+// Put simulates GitHub REST PUT requests (such as PR merge) in demo mode.
+func (d *DemoClient) Put(ctx context.Context, path string, _ any) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	bare := strings.TrimLeft(strings.Split(path, "?")[0], "/")
+	parts := strings.Split(bare, "/")
+	// repos/{owner}/{repo}/pulls/{number}/merge
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "merge" {
+		num, _ := strconv.Atoi(parts[4])
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for i := range d.prs {
+			if d.prs[i].number == num {
+				if d.prs[i].mergeable == "CONFLICTING" {
+					return Response{StatusCode: http.StatusMethodNotAllowed}, fmt.Errorf("GitHub HTTP 405: Pull Request is not mergeable")
+				}
+				now := time.Now().UTC()
+				d.prs[i].state = "closed"
+				d.prs[i].merged = true
+				d.prs[i].mergedAt = demoISO(now)
+				d.prs[i].mergeSHA = fmt.Sprintf("m%06d0e7d91c5a3b8f6240d17c9e2ab45f3068", num)
+				d.prs[i].updatedAt = demoISO(now)
+				return Response{StatusCode: http.StatusOK, Body: []byte(`{"merged":true}`)}, nil
+			}
+		}
+		return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+	}
+	return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+}
+
+// MarkPRMergeable updates a demo PR's mergeable state after simulated conflict resolution push.
+func (d *DemoClient) MarkPRMergeable(num int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := range d.prs {
+		if d.prs[i].number == num {
+			d.prs[i].mergeable = "MERGEABLE"
+			d.prs[i].updatedAt = demoISO(time.Now().UTC())
+		}
+	}
+}
+
+// GraphQL simulates GitHub GraphQL PR list queries in demo mode.
+func (d *DemoClient) GraphQL(ctx context.Context, _ string, _ map[string]any) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	d.mu.Lock()
+	prs := append([]demoPRState(nil), d.prs...)
+	d.mu.Unlock()
+
+	nodes := make([]map[string]any, 0, len(prs))
+	for _, p := range prs {
+		gqlState := "OPEN"
+		if p.merged {
+			gqlState = "MERGED"
+		} else if p.state == "closed" {
+			gqlState = "CLOSED"
+		}
+		var mergedAt any
+		if p.mergedAt != "" {
+			mergedAt = p.mergedAt
+		}
+		var mergeCommit any
+		if p.mergeSHA != "" {
+			mergeCommit = map[string]any{"oid": p.mergeSHA}
+		}
+		nodes = append(nodes, map[string]any{
+			"number":              p.number,
+			"title":               p.title,
+			"body":                p.body,
+			"state":               gqlState,
+			"isDraft":             p.draft,
+			"url":                 fmt.Sprintf("%s/pull/%d", demoWebURL, p.number),
+			"updatedAt":           p.updatedAt,
+			"mergedAt":            mergedAt,
+			"mergeable":           p.mergeable,
+			"reviewDecision":      p.reviewDecision,
+			"additions":           p.additions,
+			"deletions":           p.deletions,
+			"changedFiles":        p.changedFiles,
+			"isCrossRepository":   false,
+			"maintainerCanModify": true,
+			"headRepository":      map[string]any{"nameWithOwner": "acme/storefront"},
+			"author":              map[string]any{"login": p.author},
+			"headRefName":         p.headRef,
+			"headRefOid":          p.headSHA,
+			"baseRefName":         p.baseRef,
+			"mergeCommit":         mergeCommit,
+		})
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"mergeCommitAllowed": true,
+				"squashMergeAllowed": true,
+				"rebaseMergeAllowed": true,
+				"pullRequests": map[string]any{
+					"nodes": nodes,
+				},
+			},
+		},
+	})
+	return Response{StatusCode: http.StatusOK, Body: raw}, nil
 }
 
 type demoBuild struct {
@@ -268,9 +593,34 @@ func demoISOMs(t time.Time) string {
 	return t.UTC().Format("2006-01-02T15:04:05.000Z")
 }
 
+func (d *DemoClient) rerunFor(runID int64) (demoRerun, bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	rr, ok := d.reruns[runID]
+	return rr, ok
+}
+
 func (d *DemoClient) runMap(b demoBuild, linting bool, now time.Time) map[string]any {
-	jobs := demoPlan(b, linting)
+	id := int64(9000 + b.number*2)
+	workflow := "Tests & Deploy"
+	if linting {
+		id++
+		workflow = "Linting & Security"
+	}
+	started := d.startOf(b)
+	if linting {
+		started = started.Add(time.Second)
+	}
 	elapsed := d.elapsedOf(b, now)
+	attempt := 1
+	if rr, ok := d.rerunFor(id); ok {
+		b.outcome = "running"
+		started = rr.startedAt
+		elapsed = max(0.0, now.Sub(rr.startedAt).Seconds())
+		attempt = 2
+	}
+
+	jobs := demoPlan(b, linting)
 	end := demoEndOf(jobs)
 	done := elapsed >= end
 	var anyFailed, anyCancelled bool
@@ -281,16 +631,6 @@ func (d *DemoClient) runMap(b demoBuild, linting bool, now time.Time) map[string
 		if j.outcome == "cancelled" {
 			anyCancelled = true
 		}
-	}
-	started := d.startOf(b)
-	if linting {
-		started = started.Add(time.Second)
-	}
-	id := int64(9000 + b.number*2)
-	workflow := "Tests & Deploy"
-	if linting {
-		id++
-		workflow = "Linting & Security"
 	}
 	status := "in_progress"
 	var conclusion any
@@ -305,7 +645,7 @@ func (d *DemoClient) runMap(b demoBuild, linting bool, now time.Time) map[string
 		default:
 			conclusion = "success"
 		}
-		updated = d.startOf(b).Add(time.Duration(end * float64(time.Second)))
+		updated = started.Add(time.Duration(end * float64(time.Second)))
 	}
 	return map[string]any{
 		"id":             id,
@@ -315,7 +655,7 @@ func (d *DemoClient) runMap(b demoBuild, linting bool, now time.Time) map[string
 		"event":          b.event,
 		"actor":          map[string]any{"login": b.actor},
 		"run_number":     int(id - 4000),
-		"run_attempt":    1,
+		"run_attempt":    attempt,
 		"head_sha":       b.sha + "0e7d91c5a3b8f6240d17c9e2ab45f3068",
 		"html_url":       fmt.Sprintf("%s/actions/runs/%d", demoWebURL, id),
 		"status":         status,
@@ -374,8 +714,19 @@ func (d *DemoClient) jobsJSON(runID int64, now time.Time) []byte {
 	}
 	if b, ok := demoBuildOfRun(runID); ok {
 		linting := runID%2 == 1
+		origJobs := demoPlan(b, linting)
+		origOutcomes := make(map[int64]string, len(origJobs))
+		for _, oj := range origJobs {
+			origOutcomes[oj.id] = oj.outcome
+		}
 		elapsed := d.elapsedOf(b, now)
 		base := d.startOf(b)
+		rr, hasRerun := d.rerunFor(runID)
+		if hasRerun {
+			b.outcome = "running"
+			base = rr.startedAt
+			elapsed = max(0.0, now.Sub(rr.startedAt).Seconds())
+		}
 		at := func(sec float64) string {
 			return demoISO(base.Add(time.Duration(sec * float64(time.Second))))
 		}
@@ -384,17 +735,25 @@ func (d *DemoClient) jobsJSON(runID int64, now time.Time) []byte {
 			workflow = "Linting & Security"
 		}
 		for _, j := range demoPlan(b, linting) {
-			if elapsed < j.created {
+			jElapsed := elapsed
+			if hasRerun && rr.failedOnly {
+				if origOutcomes[j.id] == "success" {
+					jElapsed = 1e9
+				} else {
+					j.created = 0
+				}
+			}
+			if jElapsed < j.created {
 				continue
 			}
 			skipped := j.outcome == "skipped"
-			done := skipped || elapsed >= j.end
-			running := !done && elapsed >= j.start
+			done := skipped || jElapsed >= j.end
+			running := !done && jElapsed >= j.start
 			steps := make([]map[string]any, 0, len(j.steps))
 			if running || done {
 				for i, s := range j.steps {
-					stepDone := elapsed >= s.end || s.outcome == "skipped"
-					stepRunning := !stepDone && elapsed >= s.start
+					stepDone := jElapsed >= s.end || s.outcome == "skipped"
+					stepRunning := !stepDone && jElapsed >= s.start
 					status := "queued"
 					var conclusion, startedAt, completedAt any
 					if stepDone {
@@ -691,35 +1050,18 @@ func (d *DemoClient) repositoriesJSON() []byte {
 }
 
 func (d *DemoClient) pullRequestsJSON() []byte {
-	padSHA := func(short string) string {
-		return short + "0e7d91c5a3b8f6240d17c9e2ab45f3068"
-	}
-	type prSpec struct {
-		number   int
-		title    string
-		state    string
-		draft    bool
-		author   string
-		headRef  string
-		headSHA  string
-		baseRef  string
-		merged   bool
-		mergeSHA string
-		agoSec   int
-	}
-	list := []prSpec{
-		{15, "Add mobile Apple Pay button", "open", false, "mira", "apple-pay", "9a2d5ef", "main", false, "", 75},
-		{14, "Add gift cards to checkout", "closed", false, "mira", "gift-cards", "c07a3de", "main", true, "4f1c2ab", 192},
-		{13, "Show order totals with tax", "open", false, "tomas", "order-totals", "b83e01d", "main", false, "", 26 * 60},
-		{11, "Bump rails from 8.1.1 to 8.1.2", "closed", false, "dependabot", "dependabot/bundler/rails-8.1.2", "e2a94c7", "main", true, "0d7b3e9", 59 * 60},
-		{10, "Experimental GraphQL storefront API", "closed", false, "tomas", "graphql-api", "dead001", "main", false, "", 160 * 60},
-	}
-	out := make([]map[string]any, 0, len(list))
-	for _, p := range list {
+	d.mu.Lock()
+	prs := append([]demoPRState(nil), d.prs...)
+	d.mu.Unlock()
+
+	out := make([]map[string]any, 0, len(prs))
+	for _, p := range prs {
 		var mergedAt, mergeCommit any
-		if p.merged {
-			mergedAt = demoISO(d.origin.Add(-time.Duration(p.agoSec) * time.Second))
-			mergeCommit = padSHA(p.mergeSHA)
+		if p.mergedAt != "" {
+			mergedAt = p.mergedAt
+		}
+		if p.mergeSHA != "" {
+			mergeCommit = p.mergeSHA
 		}
 		out = append(out, map[string]any{
 			"number":           p.number,
@@ -728,12 +1070,80 @@ func (d *DemoClient) pullRequestsJSON() []byte {
 			"draft":            p.draft,
 			"html_url":         fmt.Sprintf("%s/pull/%d", demoWebURL, p.number),
 			"user":             map[string]any{"login": p.author},
-			"head":             map[string]any{"ref": p.headRef, "sha": padSHA(p.headSHA)},
+			"head":             map[string]any{"ref": p.headRef, "sha": p.headSHA},
 			"base":             map[string]any{"ref": p.baseRef},
 			"merged_at":        mergedAt,
 			"merge_commit_sha": mergeCommit,
-			"updated_at":       demoISO(d.origin.Add(-time.Duration(p.agoSec) * time.Second)),
+			"updated_at":       p.updatedAt,
 		})
+	}
+	raw, _ := json.Marshal(out)
+	return raw
+}
+
+func (d *DemoClient) prFilesJSON(num int) []byte {
+	var files []map[string]any
+	switch num {
+	case 15:
+		files = []map[string]any{
+			{
+				"filename": "app/javascript/controllers/apple_pay_controller.js",
+				"status":   "added", "additions": 31, "deletions": 0, "changes": 31,
+				"patch": "@@ -0,0 +1,14 @@\n+import { Controller } from \"@hotwired/stimulus\"\n+\n+export default class extends Controller {\n+  connect() {\n+    if (window.ApplePaySession?.canMakePayments()) {\n+      this.element.hidden = false\n+    }\n+  }\n+}",
+			},
+			{
+				"filename": "app/views/checkouts/show.html.erb",
+				"status":   "modified", "additions": 11, "deletions": 8, "changes": 19,
+				"patch": "@@ -18,10 +18,13 @@\n   <div class=\"payment-methods\">\n-    <%= f.submit \"Pay now\", class: \"btn-primary\" %>\n+    <button data-controller=\"apple-pay\" hidden class=\"btn-apple-pay\">\n+      Pay with Apple Pay\n+    </button>\n+    <%= f.submit \"Pay with card\", class: \"btn-primary\" %>\n   </div>",
+			},
+		}
+	case 13:
+		files = []map[string]any{
+			{
+				"filename": "app/models/order_total.rb",
+				"status":   "modified", "additions": 24, "deletions": 9, "changes": 33,
+				"patch": "@@ -12,9 +12,14 @@ class OrderTotal\n   def total\n-    subtotal + shipping\n+    subtotal + shipping + vat_amount\n+  end\n+\n+  def vat_amount\n+    (subtotal * 0.21).round(2)\n   end\n end",
+			},
+			{
+				"filename": "spec/models/order_total_spec.rb",
+				"status":   "modified", "additions": 41, "deletions": 10, "changes": 51,
+				"patch": "@@ -15,6 +15,10 @@ RSpec.describe OrderTotal do\n   it \"includes tax in the total\" do\n+    order = OrderTotal.new(subtotal: 100.0)\n+    expect(order.total).to eq(121.0)\n   end",
+			},
+		}
+	default:
+		files = []map[string]any{
+			{
+				"filename": "CHANGELOG.md",
+				"status":   "modified", "additions": 4, "deletions": 2, "changes": 6,
+				"patch": fmt.Sprintf("@@ -1,4 +1,6 @@\n+## PR #%d\n+- Updated storefront checkout behavior", num),
+			},
+		}
+	}
+	raw, _ := json.Marshal(files)
+	return raw
+}
+
+func (d *DemoClient) prCommentsJSON(num int) []byte {
+	d.mu.Lock()
+	list := append([]PRComment(nil), d.comments[num]...)
+	d.mu.Unlock()
+
+	out := make([]map[string]any, 0, len(list))
+	for _, c := range list {
+		item := map[string]any{
+			"id":         c.ID,
+			"path":       c.Path,
+			"side":       c.Side,
+			"line":       c.Line,
+			"body":       c.Body,
+			"created_at": c.CreatedAt,
+			"user":       map[string]any{"login": c.Author},
+		}
+		if c.StartLine > 0 {
+			item["start_line"] = c.StartLine
+			item["start_side"] = c.StartSide
+		}
+		out = append(out, item)
 	}
 	raw, _ := json.Marshal(out)
 	return raw
@@ -753,6 +1163,14 @@ func (d *DemoClient) Respond(path string, now time.Time) ([]byte, bool) {
 	}
 	if strings.HasSuffix(bare, "/pulls") {
 		return d.pullRequestsJSON(), true
+	}
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "files" {
+		num, _ := strconv.Atoi(parts[4])
+		return d.prFilesJSON(num), true
+	}
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "comments" {
+		num, _ := strconv.Atoi(parts[4])
+		return d.prCommentsJSON(num), true
 	}
 	if strings.HasSuffix(bare, "/logs") {
 		stepsIdx := -1

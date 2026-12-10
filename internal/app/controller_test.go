@@ -7,6 +7,7 @@ import (
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/x3x5g63/gh-ship/internal/github"
+	"github.com/x3x5g63/gh-ship/internal/gitworktree"
 )
 
 func drainCmds(t *testing.T, c *Controller, cmd tea.Cmd) {
@@ -47,7 +48,7 @@ func TestControllerWithDemoClient(t *testing.T) {
 	demo := github.NewDemoClient(time.Now())
 	ctrl := NewController(demo, Options{
 		Repo:        "acme/storefront",
-		View:        ViewBuilds,
+		View:        ViewRuns,
 		Demo:        true,
 		NoNotify:    true,
 		DisablePoll: true,
@@ -164,5 +165,113 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 	drainCmds(t, ctrl, ctrl.TogglePRMine())
 	if ctrl.CurrentUser != "mira" {
 		t.Fatalf("expected CurrentUser mira, got %q", ctrl.CurrentUser)
+	}
+	drainCmds(t, ctrl, ctrl.TogglePRMine())
+
+	// Fetch PR files, submit review, and merge PR #15.
+	drainCmds(t, ctrl, ctrl.FetchPRFiles(15))
+	files, ok := ctrl.PRFiles(15)
+	if !ok || len(files) != 2 {
+		t.Fatalf("expected 2 PR files cached for #15, got ok=%v len=%d", ok, len(files))
+	}
+	drainCmds(t, ctrl, ctrl.SubmitReview(15, github.ReviewApprove, "LGTM", []github.PRComment{
+		{
+			Path: "app/javascript/controllers/apple_pay_controller.js",
+			Side: "RIGHT",
+			Line: 3,
+			Body: "nice controller",
+		},
+	}))
+	if toast := ctrl.ConsumeToast(); !strings.Contains(toast, "approve") {
+		t.Fatalf("expected approve toast, got %q", toast)
+	}
+	p15, _ := ctrl.SelectedPRPipeline()
+	if p15.PR.ReviewDecision != "APPROVED" {
+		t.Fatalf("expected PR #15 ReviewDecision APPROVED, got %q", p15.PR.ReviewDecision)
+	}
+	if cms := ctrl.PRComments(15); len(cms) != 1 || cms[0].Line != 3 {
+		t.Fatalf("expected 1 inline review comment cached on PR #15, got %#v", cms)
+	}
+	drainCmds(t, ctrl, ctrl.PostInlineComment(15, p15.PR.HeadSHA, github.PRComment{
+		Path:      "app/javascript/controllers/apple_pay_controller.js",
+		Side:      "RIGHT",
+		StartSide: "RIGHT",
+		StartLine: 5,
+		Line:      7,
+		Body:      "check availability",
+	}))
+	if cms := ctrl.PRComments(15); len(cms) != 2 || cms[1].StartLine != 5 || cms[1].Line != 7 {
+		t.Fatalf("expected multi-line inline comment cached on PR #15, got %#v", cms)
+	}
+
+	// Verify conflicting PR #13 merge returns error without merging.
+	drainCmds(t, ctrl, ctrl.SelectPR(13))
+	drainCmds(t, ctrl, ctrl.MergePR(13, github.MergeMethodSquash, ""))
+	if toast := ctrl.ConsumeToast(); !strings.Contains(toast, "action failed") {
+		t.Fatalf("expected conflict merge failure toast, got %q", toast)
+	}
+
+	// Resolve PR #13 conflicts via isolated worktree manager and verify PR #13 becomes MERGEABLE.
+	drainCmds(t, ctrl, ctrl.StartConflictResolution(13, gitworktree.StrategyMerge))
+	if ctrl.ConflictSession == nil || ctrl.ConflictSession.RemainingCount() != 2 {
+		t.Fatalf("expected active conflict session with 2 files for PR #13, got %+v err=%q", ctrl.ConflictSession, ctrl.ConflictError)
+	}
+	for _, cf := range ctrl.ConflictSession.Files {
+		drainCmds(t, ctrl, ctrl.ResolveConflictChoice(cf.Path, 0, gitworktree.ChoiceOurs))
+	}
+	if !ctrl.ConflictSession.AllResolved() {
+		t.Fatalf("expected all PR #13 conflicts resolved, remaining=%d", ctrl.ConflictSession.RemainingCount())
+	}
+	drainCmds(t, ctrl, ctrl.CommitAndPushConflictResolution())
+	if ctrl.ConflictSession != nil || ctrl.ConflictError != "" {
+		t.Fatalf("expected conflict session cleared after push, got sess=%+v err=%q", ctrl.ConflictSession, ctrl.ConflictError)
+	}
+	p13, _ := ctrl.SelectedPRPipeline()
+	if p13.PR.Mergeable != "MERGEABLE" {
+		t.Fatalf("expected PR #13 Mergeable=MERGEABLE after push, got %q", p13.PR.Mergeable)
+	}
+
+	// Merge open PR #15 via fresh demo client and verify Post-Merge stage auto-focuses.
+	demo2 := github.NewDemoClient(time.Now())
+	ctrl2 := NewController(demo2, Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	drainCmds(t, ctrl2, ctrl2.Init())
+	drainCmds(t, ctrl2, ctrl2.MergePR(15, github.MergeMethodSquash, "Ship Apple Pay"))
+	if toast := ctrl2.ConsumeToast(); !strings.Contains(toast, "merged") {
+		t.Fatalf("expected merge toast, got %q", toast)
+	}
+	if ctrl2.PRStage != github.StagePostMerge {
+		t.Fatalf("expected Post-Merge stage after merge, got %q", ctrl2.PRStage)
+	}
+
+	// Verify RerunScope and RerunRuns work in both PRs view and Runs view.
+	drainCmds(t, ctrl2, ctrl2.SelectPR(13))
+	scopePR, ok := ctrl2.CurrentRerunScope()
+	if !ok || !scopePR.CanRerunFailed() || len(scopePR.FailedRuns) != 1 {
+		t.Fatalf("expected 1 failed rerun target on PR #13, got ok=%v scope=%+v", ok, scopePR)
+	}
+	drainCmds(t, ctrl2, ctrl2.RerunRuns([]int64{scopePR.FailedRuns[0].ID}, scopePR.Build.FullSHA, true))
+	if toast := ctrl2.ConsumeToast(); !strings.Contains(toast, "re-running failed jobs") {
+		t.Fatalf("expected rerun toast, got %q", toast)
+	}
+	p13Again, _ := ctrl2.SelectedPRPipeline()
+	if !github.IsActive(p13Again.Checks.State) {
+		t.Fatalf("expected PR #13 checks active after rerun, got %q", p13Again.Checks.State)
+	}
+
+	drainCmds(t, ctrl2, ctrl2.ToggleView())
+	// Move to commit #5 (failed main build b83e01d / d2f6a85).
+	for range len(ctrl2.Builds) {
+		if b, ok := ctrl2.SelectedBuild(); ok && b.State == "failure" {
+			break
+		}
+		drainCmds(t, ctrl2, ctrl2.MoveBuild(1))
+	}
+	scopeRun, ok := ctrl2.CurrentRerunScope()
+	if !ok || !scopeRun.CanRerunFailed() {
+		t.Fatalf("expected failed rerun scope in runs view, got ok=%v scope=%+v", ok, scopeRun)
+	}
+	drainCmds(t, ctrl2, ctrl2.RerunRuns([]int64{scopeRun.FailedRuns[0].ID}, scopeRun.Build.FullSHA, false))
+	if b, _ := ctrl2.SelectedBuild(); !github.IsActive(b.State) {
+		t.Fatalf("expected run build active after rerun all, got %q", b.State)
 	}
 }

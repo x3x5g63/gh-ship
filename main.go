@@ -16,19 +16,21 @@ import (
 
 func main() {
 	var (
-		demo     bool
-		sha      string
-		prNum    int
-		builds   bool
-		noNotify bool
+		demo        bool
+		sha         string
+		prNum       int
+		runs        bool
+		buildsAlias bool
+		noNotify    bool
 	)
 	flag.BoolVar(&demo, "demo", false, "run with simulated offline acme/storefront PRs and builds")
-	flag.StringVar(&sha, "sha", "", "open on the build of a specific commit SHA (defaults to builds view)")
+	flag.StringVar(&sha, "sha", "", "open on the run of a specific commit SHA (defaults to runs view)")
 	flag.IntVar(&prNum, "pr", 0, "open on a specific pull request number in prs view")
-	flag.BoolVar(&builds, "builds", false, "start in commit builds view instead of prs view")
+	flag.BoolVar(&runs, "runs", false, "start in commit runs view instead of prs view")
+	flag.BoolVar(&buildsAlias, "builds", false, "alias for --runs")
 	flag.BoolVar(&noNotify, "no-notify", false, "disable desktop notifications when builds finish")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: gh-ship [owner/repo] [--pr <num>] [--sha <sha>] [--builds] [--demo] [--no-notify]\n")
+		fmt.Fprintf(os.Stderr, "Usage: gh-ship [owner/repo] [--pr <num>] [--sha <sha>] [--runs] [--demo] [--no-notify]\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
@@ -62,8 +64,8 @@ func main() {
 	}
 
 	view := app.ViewMode("")
-	if builds {
-		view = app.ViewBuilds
+	if runs || buildsAlias {
+		view = app.ViewRuns
 	}
 
 	ctrl := app.NewController(client, app.Options{

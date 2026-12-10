@@ -175,9 +175,19 @@ func (m *Model) renderPRsPanel(rect Rect, hits *[]Hitbox) string {
 			}
 			pBadge = StatusIcon(st, m.spinner)
 		}
-		stageMini := cBadge + StyleDim.Render("→") + pBadge
+		metaBadges := ""
+		if p.PR.Mergeable == "CONFLICTING" {
+			metaBadges += StyleBadBd.Render("⚡") + " "
+		}
+		switch p.PR.ReviewDecision {
+		case "APPROVED":
+			metaBadges += StyleOK.Render("✓r") + " "
+		case "CHANGES_REQUESTED":
+			metaBadges += StyleBad.Render("!r") + " "
+		}
+		stageMini := metaBadges + cBadge + StyleDim.Render("→") + pBadge
 		if p.PR.Merged {
-			stageMini = cBadge + StyleInfo.Render("→") + pBadge
+			stageMini = metaBadges + cBadge + StyleInfo.Render("→") + pBadge
 		}
 
 		branchLabel := p.PR.HeadRef + "→" + p.PR.BaseRef
@@ -254,10 +264,30 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	}
 
 	lifecycle := p.PR.LifecycleState()
-	note := fmt.Sprintf("#%d · %s → %s · %s", p.PR.Number, p.PR.HeadRef, p.PR.BaseRef, p.PR.Author)
+	noteParts := []string{
+		fmt.Sprintf("#%d", p.PR.Number),
+		fmt.Sprintf("%s → %s", p.PR.HeadRef, p.PR.BaseRef),
+		p.PR.Author,
+	}
+	if p.PR.ChangedFiles > 0 {
+		noteParts = append(noteParts, fmt.Sprintf("+%d -%d (%d files)", p.PR.Additions, p.PR.Deletions, p.PR.ChangedFiles))
+	}
+	if p.PR.Mergeable == "CONFLICTING" {
+		noteParts = append(noteParts, "⚡ conflict")
+	}
+	switch p.PR.ReviewDecision {
+	case "APPROVED":
+		noteParts = append(noteParts, "✓ approved")
+	case "CHANGES_REQUESTED":
+		noteParts = append(noteParts, "! changes requested")
+	}
+	note := strings.Join(noteParts, " · ")
 	corner := lifecycle
 	cornerColor := ColorAccent
 	switch {
+	case p.PR.Mergeable == "CONFLICTING":
+		corner = "conflict"
+		cornerColor = ColorBad
 	case p.HasPostMerge && p.PostMerge.State == "failure", p.HasChecks && p.Checks.State == "failure":
 		cornerColor = ColorBad
 	case p.PR.Merged && (!p.HasPostMerge || p.PostMerge.State == "success"):
@@ -314,7 +344,27 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	cPill := formatPill("PR Checks", cSummary, checksSel)
 	pPill := formatPill("Post-Merge", pSummary, postSel)
 	arrow := StyleDim.Render("  →  ")
-	switchBtn := RenderKeycap("t", "switch stage", false)
+
+	type prActionBtn struct {
+		text   string
+		action HitAction
+	}
+	var rightBtns []prActionBtn
+	rightBtns = append(rightBtns, prActionBtn{RenderKeycap("t", "stage", false), HitTogglePRStage})
+	diffLbl := "diff"
+	if p.PR.ChangedFiles > 0 {
+		diffLbl = fmt.Sprintf("diff(%d)", p.PR.ChangedFiles)
+	}
+	rightBtns = append(rightBtns, prActionBtn{RenderToggle("d", diffLbl, m.prDiffOpen, true), HitTogglePRDiff})
+	if p.PR.State == "open" && !p.PR.Merged {
+		if p.PR.Mergeable == "CONFLICTING" {
+			rightBtns = append(rightBtns, prActionBtn{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
+		}
+		rightBtns = append(rightBtns,
+			prActionBtn{RenderKeycap("A", "review", false), HitOpenReviewModal},
+			prActionBtn{RenderKeycap("M", "merge", p.PR.Mergeable != "CONFLICTING"), HitOpenMergeModal},
+		)
+	}
 
 	stageY := rect.Y + 2
 	cx := rect.X + 1
@@ -327,13 +377,46 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	)
 
 	leftRow2 := cPill + arrow + pPill
-	gap2 := max(1, innerW-lipgloss.Width(leftRow2)-lipgloss.Width(switchBtn))
-	if lipgloss.Width(leftRow2)+lipgloss.Width(switchBtn)+1 <= innerW {
-		sx := rect.X + 1 + lipgloss.Width(leftRow2) + gap2
-		*hits = append(*hits, Hitbox{Rect: Rect{X: sx, Y: stageY, W: lipgloss.Width(switchBtn), H: 1}, Action: HitTogglePRStage})
-		leftRow2 += strings.Repeat(" ", gap2) + switchBtn
+	if scope, ok := c.CurrentRerunScope(); ok && scope.CanRerunFailed() {
+		rerunBtn := prActionBtn{RenderKeycap("R", "rerun", false), HitOpenRerunModal}
+		extraW := lipgloss.Width(rerunBtn.text) + 1
+		curW := 0
+		for i, b := range rightBtns {
+			if i > 0 {
+				curW++
+			}
+			curW += lipgloss.Width(b.text)
+		}
+		if lipgloss.Width(leftRow2)+curW+extraW+2 <= innerW {
+			rightBtns = append(rightBtns, rerunBtn)
+		}
 	}
-	row2 := leftRow2
+	var btnsStr string
+	btnsW := 0
+	for i, b := range rightBtns {
+		w := lipgloss.Width(b.text)
+		if i > 0 {
+			btnsW++
+		}
+		btnsW += w
+	}
+	if lipgloss.Width(leftRow2)+btnsW+2 <= innerW {
+		gap2 := innerW - lipgloss.Width(leftRow2) - btnsW
+		bx := rect.X + 1 + lipgloss.Width(leftRow2) + gap2
+		var sb strings.Builder
+		for i, b := range rightBtns {
+			if i > 0 {
+				sb.WriteByte(' ')
+				bx++
+			}
+			w := lipgloss.Width(b.text)
+			*hits = append(*hits, Hitbox{Rect: Rect{X: bx, Y: stageY, W: w, H: 1}, Action: b.action})
+			sb.WriteString(b.text)
+			bx += w
+		}
+		btnsStr = strings.Repeat(" ", gap2) + sb.String()
+	}
+	row2 := leftRow2 + btnsStr
 
 	lines := []string{row1, row2}
 	if hasBuild {

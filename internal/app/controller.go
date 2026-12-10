@@ -13,6 +13,7 @@ import (
 	"github.com/x3x5g63/gh-ship/internal/estimate"
 	"github.com/x3x5g63/gh-ship/internal/failures"
 	"github.com/x3x5g63/gh-ship/internal/github"
+	"github.com/x3x5g63/gh-ship/internal/gitworktree"
 )
 
 const (
@@ -27,9 +28,12 @@ var (
 	validShaRe  = regexp.MustCompile(`^[0-9a-fA-F]{7,40}$`)
 )
 
-// APIClient is the GitHub REST client interface consumed by Controller.
+// APIClient is the GitHub REST + GraphQL client interface consumed by Controller.
 type APIClient interface {
 	Get(ctx context.Context, path, etag string) (github.Response, error)
+	Post(ctx context.Context, path string, payload any) (github.Response, error)
+	Put(ctx context.Context, path string, payload any) (github.Response, error)
+	GraphQL(ctx context.Context, query string, variables map[string]any) (github.Response, error)
 }
 
 // LineMark highlights failure lines in the log viewer.
@@ -99,6 +103,11 @@ type keptJobs struct {
 	updatedAt string
 }
 
+type cachedPRFiles struct {
+	headSHA string
+	files   []github.PRFile
+}
+
 type stepLogCache struct {
 	lines    map[int][]github.LogLine
 	inFlight map[int]bool
@@ -115,12 +124,12 @@ func newStepLogCache() *stepLogCache {
 	}
 }
 
-// ViewMode selects between the PR lifecycle view (default) and the commit builds view.
+// ViewMode selects between the PR lifecycle view (default) and the commit runs view.
 type ViewMode string
 
 const (
-	ViewPRs    ViewMode = "prs"
-	ViewBuilds ViewMode = "builds"
+	ViewPRs  ViewMode = "prs"
+	ViewRuns ViewMode = "runs"
 
 	PostMergeGrace = 20 * time.Second
 )
@@ -131,6 +140,8 @@ type Options struct {
 	SHA         string
 	PR          int
 	View        ViewMode
+	RepoDir     string
+	Worktree    gitworktree.Manager
 	Demo        bool
 	NoNotify    bool
 	DisablePoll bool
@@ -158,12 +169,25 @@ type Controller struct {
 	AllPRs         []github.PullRequest
 	AllPRPipelines []github.PRPipeline
 	PRPipelines    []github.PRPipeline
+	MergePolicy    github.RepoMergePolicy
 	SelectedPR     int
 	PRStage        string
 	prStagePinned  bool
 	wantPR         int
 	CurrentUser    string
 	userFetched    bool
+
+	prFiles         map[int]cachedPRFiles
+	prComments      map[int][]github.PRComment
+	PRFilesLoading  bool
+	PRFilesError    string
+	PRMutating      bool
+	Rerunning       bool
+	ConflictSession *gitworktree.Session
+	ConflictBusy    bool
+	ConflictError   string
+	worktree        gitworktree.Manager
+	pendingToast    string
 
 	PROpenOnly    bool
 	PRRunningOnly bool
@@ -232,14 +256,23 @@ func NewController(client APIClient, opts Options) *Controller {
 	view := opts.View
 	if view == "" {
 		if opts.SHA != "" && opts.PR == 0 {
-			view = ViewBuilds
+			view = ViewRuns
 		} else {
 			view = ViewPRs
+		}
+	}
+	wt := opts.Worktree
+	if wt == nil {
+		if opts.Demo {
+			wt = gitworktree.NewDemoManager()
+		} else {
+			wt = gitworktree.NewGitManager()
 		}
 	}
 	c := &Controller{
 		client:        client,
 		opts:          opts,
+		worktree:      wt,
 		View:          view,
 		PRStage:       github.StageChecks,
 		wantPR:        opts.PR,
@@ -252,6 +285,8 @@ func NewController(client APIClient, opts Options) *Controller {
 		stepLogs:      make(map[int64]*stepLogCache),
 		prExtraRuns:   make(map[string][]github.Run),
 		prShaFetched:  make(map[string]bool),
+		prFiles:       make(map[int]cachedPRFiles),
+		prComments:    make(map[int][]github.PRComment),
 		prevPRMerged:  make(map[int]bool),
 		prevPostMerge: make(map[int]string),
 	}
@@ -435,11 +470,37 @@ type reposPageMsg struct {
 }
 
 type prsMsg struct {
-	repo string
-	path string
-	resp github.Response
-	prs  []github.PullRequest
-	err  error
+	repo      string
+	path      string
+	resp      github.Response
+	prs       []github.PullRequest
+	policy    github.RepoMergePolicy
+	hasPolicy bool
+	err       error
+}
+
+type prFilesMsg struct {
+	repo    string
+	prNum   int
+	headSHA string
+	files   []github.PRFile
+	err     error
+}
+
+type prCommentsMsg struct {
+	repo     string
+	prNum    int
+	comments []github.PRComment
+}
+
+type prMutationMsg struct {
+	repo            string
+	prNum           int
+	toast           string
+	merged          bool
+	clearDrafts     bool
+	refreshComments bool
+	err             error
 }
 
 type prShaRunsMsg struct {
@@ -504,8 +565,144 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			return nil, true
 		}
 		c.recordETag(m.path, m.resp)
+		if m.hasPolicy {
+			c.MergePolicy = m.policy
+		}
 		c.applyPullRequests(m.prs)
 		return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs()), true
+
+	case prFilesMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.PRFilesLoading = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.PRFilesError = m.err.Error()
+			return nil, true
+		}
+		c.PRFilesError = ""
+		c.prFiles[m.prNum] = cachedPRFiles{headSHA: m.headSHA, files: m.files}
+		return nil, true
+
+	case prCommentsMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		if m.repo == c.Repo {
+			c.prComments[m.prNum] = m.comments
+		}
+		return nil, true
+
+	case prMutationMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.PRMutating = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.Error = m.err.Error()
+			c.pendingToast = "action failed: " + m.err.Error()
+			return nil, true
+		}
+		c.Error = ""
+		c.pendingToast = m.toast
+		if m.merged && m.prNum == c.SelectedPR {
+			c.PRStage = github.StagePostMerge
+			c.prStagePinned = false
+		}
+		cmds := []tea.Cmd{c.Refresh()}
+		if m.refreshComments {
+			cmds = append(cmds, c.fetchPRComments(m.prNum))
+		}
+		return tea.Batch(cmds...), true
+
+	case conflictPreparedMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.ConflictBusy = false
+		if m.repo != c.Repo {
+			if m.sess != nil {
+				_ = c.worktree.AbortAndCleanup(context.Background(), m.sess)
+			}
+			return nil, true
+		}
+		if m.err != nil {
+			c.ConflictError = m.err.Error()
+			c.pendingToast = "conflict setup failed: " + m.err.Error()
+			return nil, true
+		}
+		c.CleanupConflictSession()
+		c.ConflictSession = m.sess
+		c.ConflictError = ""
+		return nil, true
+
+	case conflictUpdatedMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.ConflictBusy = false
+		if m.err != nil {
+			c.ConflictError = m.err.Error()
+			c.pendingToast = "conflict update failed: " + m.err.Error()
+			return nil, true
+		}
+		c.ConflictError = ""
+		if m.toast != "" {
+			c.pendingToast = m.toast
+		}
+		return nil, true
+
+	case conflictPushedMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.ConflictBusy = false
+		if m.err != nil {
+			c.ConflictError = m.err.Error()
+			c.pendingToast = "conflict push failed: " + m.err.Error()
+			return nil, true
+		}
+		c.ConflictSession = nil
+		c.ConflictError = ""
+		c.pendingToast = m.toast
+		c.markPRMergeableLocally(m.prNum)
+		return c.Refresh(), true
+
+	case conflictAbortedMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.ConflictBusy = false
+		c.ConflictSession = nil
+		c.ConflictError = ""
+		if m.toast != "" {
+			c.pendingToast = m.toast
+		}
+		return nil, true
+
+	case rerunMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.Rerunning = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.Error = m.err.Error()
+			c.pendingToast = "rerun failed: " + m.err.Error()
+			return nil, true
+		}
+		c.Error = ""
+		c.pendingToast = m.toast
+		for _, id := range m.runIDs {
+			if kept, ok := c.jobsOfRun[id]; ok {
+				for _, j := range kept.jobs {
+					delete(c.stepLogs, j.ID)
+				}
+			}
+			delete(c.jobsOfRun, id)
+		}
+		if m.fullSHA != "" {
+			delete(c.prShaFetched, m.fullSHA)
+			delete(c.prExtraRuns, m.fullSHA)
+		}
+		delete(c.etags, fmt.Sprintf("repos/%s/actions/runs?per_page=100", c.Repo))
+		if m.fullSHA != "" {
+			delete(c.etags, fmt.Sprintf("repos/%s/actions/runs?per_page=100&head_sha=%s", c.Repo, m.fullSHA))
+		}
+		c.clearJob()
+		return tea.Batch(c.Refresh(), c.fetchPRMissingRuns()), true
 
 	case prShaRunsMsg:
 		c.inFlight = max(0, c.inFlight-1)

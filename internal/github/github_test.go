@@ -270,6 +270,54 @@ func TestDemoClientResponds(t *testing.T) {
 	if pipelines[1].PR.Number != 14 || !pipelines[1].HasChecks || !pipelines[1].HasPostMerge || pipelines[1].PostMerge.State != "running" {
 		t.Fatalf("unexpected PR #14 pipeline: %+v", pipelines[1])
 	}
+
+	gqlResp, err := demo.GraphQL(t.Context(), PRListGraphQLQuery, nil)
+	if err != nil {
+		t.Fatalf("DemoClient GraphQL error: %v", err)
+	}
+	gqlPRs, policy, err := ParsePRListGraphQL(gqlResp.Body)
+	if err != nil || len(gqlPRs) != 5 || !policy.SquashMergeAllowed {
+		t.Fatalf("ParsePRListGraphQL failed: prs=%d policy=%+v err=%v", len(gqlPRs), policy, err)
+	}
+	if gqlPRs[2].Number != 13 || gqlPRs[2].Mergeable != "CONFLICTING" || gqlPRs[2].ReviewDecision != "CHANGES_REQUESTED" {
+		t.Fatalf("expected PR #13 conflict + changes_requested, got %+v", gqlPRs[2])
+	}
+
+	filesResp, err := demo.Get(t.Context(), "repos/acme/storefront/pulls/15/files?per_page=100", "")
+	if err != nil {
+		t.Fatalf("DemoClient PR files error: %v", err)
+	}
+	files, err := ParsePRFiles(filesResp.Body)
+	if err != nil || len(files) != 2 || files[0].Patch == "" {
+		t.Fatalf("ParsePRFiles failed: files=%+v err=%v", files, err)
+	}
+}
+
+func TestHTTPClientPostPutAndGraphQL(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/graphql":
+			_, _ = w.Write([]byte(`{"errors":[{"message":"Bad query"}]}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/a/b/pulls/1/reviews":
+			_, _ = w.Write([]byte(`{"id":42}`))
+		case r.Method == http.MethodPut && r.URL.Path == "/repos/a/b/pulls/1/merge":
+			_, _ = w.Write([]byte(`{"merged":true}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	client := NewHTTPClientWithBase(srv.URL, "tok", srv.Client())
+	if _, err := client.GraphQL(t.Context(), "query{}", nil); err == nil {
+		t.Fatal("expected GraphQL errors array to return error")
+	}
+	if _, err := client.Post(t.Context(), "repos/a/b/pulls/1/reviews", map[string]any{"event": ReviewApprove}); err != nil {
+		t.Fatalf("Post review error: %v", err)
+	}
+	if _, err := client.Put(t.Context(), "repos/a/b/pulls/1/merge", map[string]any{"merge_method": MergeMethodSquash}); err != nil {
+		t.Fatalf("Put merge error: %v", err)
+	}
 }
 
 func TestAssemblePRPipelinesSplitsClosedRunsAndGraceWindow(t *testing.T) {
@@ -311,5 +359,134 @@ func TestAssemblePRPipelinesSplitsClosedRunsAndGraceWindow(t *testing.T) {
 	}
 	if !pipelines[1].WaitingPostMerge || pipelines[1].HasPostMerge {
 		t.Fatalf("PR #102 should be in WaitingPostMerge grace window: %+v", pipelines[1])
+	}
+}
+
+func TestParsePatchLinesAndComments(t *testing.T) {
+	patch := "@@ -10,4 +10,5 @@\n ctx1\n-old line\n+new line 1\n+new line 2\n ctx2"
+	lines := ParsePatchLines(patch)
+	if len(lines) != 6 {
+		t.Fatalf("ParsePatchLines len = %d, want 6", len(lines))
+	}
+	tests := []struct {
+		idx      int
+		wantKind string
+		wantSide string
+		wantLine int
+		wantOK   bool
+	}{
+		{0, "hunk", "", 0, false},
+		{1, "context", "RIGHT", 10, true},
+		{2, "del", "LEFT", 11, true},
+		{3, "add", "RIGHT", 11, true},
+		{4, "add", "RIGHT", 12, true},
+		{5, "context", "RIGHT", 13, true},
+	}
+	for _, tc := range tests {
+		got := lines[tc.idx]
+		side, line, ok := got.CommentTarget()
+		if got.Kind != tc.wantKind || side != tc.wantSide || line != tc.wantLine || ok != tc.wantOK {
+			t.Fatalf("line %d = (%q, %q, %d, %v), want (%q, %q, %d, %v)",
+				tc.idx, got.Kind, side, line, ok, tc.wantKind, tc.wantSide, tc.wantLine, tc.wantOK)
+		}
+	}
+
+	raw := `[{"id":7,"path":"a.go","side":"RIGHT","line":12,"start_side":"RIGHT","start_line":11,"body":"check range","user":{"login":"mira"}}]`
+	cms, err := ParsePRComments([]byte(raw))
+	if err != nil || len(cms) != 1 || cms[0].StartLine != 11 || cms[0].Line != 12 || cms[0].Author != "mira" {
+		t.Fatalf("ParsePRComments unexpected: cms=%+v err=%v", cms, err)
+	}
+}
+
+func TestDemoClientInlineCommentsAndReviews(t *testing.T) {
+	demo := NewDemoClient(time.Now())
+	resp13, err := demo.Get(t.Context(), "repos/acme/storefront/pulls/13/comments", "")
+	if err != nil {
+		t.Fatalf("Get PR #13 comments error: %v", err)
+	}
+	cms13, err := ParsePRComments(resp13.Body)
+	if err != nil || len(cms13) != 1 || cms13[0].StartLine != 14 || cms13[0].Line != 16 {
+		t.Fatalf("expected seeded multi-line comment on PR #13, got %+v err=%v", cms13, err)
+	}
+
+	if _, err := demo.Post(t.Context(), "repos/acme/storefront/pulls/15/comments", map[string]any{
+		"path":      "app/javascript/controllers/apple_pay_controller.js",
+		"side":      "RIGHT",
+		"line":      6,
+		"commit_id": "abc123",
+		"body":      "handle fallback",
+	}); err != nil {
+		t.Fatalf("Post inline comment error: %v", err)
+	}
+	if _, err := demo.Post(t.Context(), "repos/acme/storefront/pulls/15/reviews", map[string]any{
+		"event": ReviewComment,
+		"body":  "summary",
+		"comments": []map[string]any{
+			{"path": "app/javascript/controllers/apple_pay_controller.js", "side": "RIGHT", "start_side": "RIGHT", "start_line": 2, "line": 4, "body": "nice"},
+		},
+	}); err != nil {
+		t.Fatalf("Post review with comments error: %v", err)
+	}
+
+	resp15, err := demo.Get(t.Context(), "repos/acme/storefront/pulls/15/comments", "")
+	if err != nil {
+		t.Fatalf("Get PR #15 comments error: %v", err)
+	}
+	cms15, err := ParsePRComments(resp15.Body)
+	if err != nil || len(cms15) != 2 {
+		t.Fatalf("expected 2 persisted comments on PR #15, got %+v err=%v", cms15, err)
+	}
+}
+
+func TestDemoClientRerunFailedJobsAndAll(t *testing.T) {
+	demo := NewDemoClient(time.Now())
+	// Run 9026 is PR #13 Tests & Deploy (failure).
+	if _, err := demo.Post(t.Context(), "repos/acme/storefront/actions/runs/9026/rerun-failed-jobs", map[string]any{}); err != nil {
+		t.Fatalf("Post rerun-failed-jobs error: %v", err)
+	}
+	runsResp, err := demo.Get(t.Context(), "repos/acme/storefront/actions/runs?per_page=100", "")
+	if err != nil {
+		t.Fatalf("Get runs after rerun error: %v", err)
+	}
+	runs, err := ParseRuns(runsResp.Body)
+	if err != nil {
+		t.Fatalf("ParseRuns after rerun error: %v", err)
+	}
+	var foundRunning bool
+	for _, r := range runs {
+		if r.ID == 9026 {
+			foundRunning = r.State == "running"
+			break
+		}
+	}
+	if !foundRunning {
+		t.Fatal("expected run 9026 to transition to running after rerun-failed-jobs")
+	}
+
+	jobsResp, err := demo.Get(t.Context(), "repos/acme/storefront/actions/runs/9026/jobs?per_page=100", "")
+	if err != nil {
+		t.Fatalf("Get jobs after rerun error: %v", err)
+	}
+	jobs, err := ParseJobs(jobsResp.Body)
+	if err != nil || len(jobs) == 0 {
+		t.Fatalf("ParseJobs after rerun failed: len=%d err=%v", len(jobs), err)
+	}
+	// Under failedOnly, previously passing 'changes' stays success while 'test' becomes running.
+	var changesOK, testActive bool
+	for _, j := range jobs {
+		switch j.Name {
+		case "changes":
+			changesOK = j.State == "success"
+		case "test":
+			testActive = j.State == "running" || j.State == "queued"
+		}
+	}
+	if !changesOK || !testActive {
+		t.Fatalf("unexpected job states under rerun-failed-jobs: %+v", jobs)
+	}
+
+	// Run 9010 is failed commit #5; test rerun all jobs.
+	if _, err := demo.Post(t.Context(), "repos/acme/storefront/actions/runs/9010/rerun", map[string]any{}); err != nil {
+		t.Fatalf("Post rerun error: %v", err)
 	}
 }

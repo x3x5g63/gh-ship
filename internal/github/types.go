@@ -108,23 +108,76 @@ type Repository struct {
 const (
 	StageChecks    = "checks"
 	StagePostMerge = "post_merge"
+
+	ReviewApprove        = "APPROVE"
+	ReviewRequestChanges = "REQUEST_CHANGES"
+	ReviewComment        = "COMMENT"
+
+	MergeMethodSquash = "squash"
+	MergeMethodMerge  = "merge"
+	MergeMethodRebase = "rebase"
 )
 
-// PullRequest represents a GitHub pull request with its head and merge commits.
+// RepoMergePolicy records which merge strategies a repository allows.
+type RepoMergePolicy struct {
+	MergeCommitAllowed bool
+	SquashMergeAllowed bool
+	RebaseMergeAllowed bool
+}
+
+// AllowedMethods returns the repository's permitted merge methods in display order.
+func (p RepoMergePolicy) AllowedMethods() []string {
+	var methods []string
+	if p.SquashMergeAllowed {
+		methods = append(methods, MergeMethodSquash)
+	}
+	if p.MergeCommitAllowed {
+		methods = append(methods, MergeMethodMerge)
+	}
+	if p.RebaseMergeAllowed {
+		methods = append(methods, MergeMethodRebase)
+	}
+	if len(methods) == 0 {
+		return []string{MergeMethodSquash, MergeMethodMerge, MergeMethodRebase}
+	}
+	return methods
+}
+
+// PRFile represents a single changed file and patch returned by GitHub's PR files endpoint.
+type PRFile struct {
+	Filename         string
+	PreviousFilename string
+	Status           string // added, modified, removed, renamed
+	Additions        int
+	Deletions        int
+	Changes          int
+	Patch            string
+}
+
+// PullRequest represents a GitHub pull request with its head, merge, conflict, and review metadata.
 type PullRequest struct {
-	Number         int
-	Title          string
-	State          string // open, closed
-	Draft          bool
-	Merged         bool
-	Author         string
-	HeadRef        string
-	HeadSHA        string
-	BaseRef        string
-	MergedAt       string
-	MergeCommitSHA string
-	URL            string
-	UpdatedAt      string
+	Number              int
+	Title               string
+	Body                string
+	State               string // open, closed
+	Draft               bool
+	Merged              bool
+	Author              string
+	HeadRef             string
+	HeadSHA             string
+	HeadRepo            string
+	BaseRef             string
+	MergedAt            string
+	MergeCommitSHA      string
+	Mergeable           string // MERGEABLE, CONFLICTING, UNKNOWN, or ""
+	ReviewDecision      string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or ""
+	Additions           int
+	Deletions           int
+	ChangedFiles        int
+	IsCrossRepo         bool
+	MaintainerCanModify bool
+	URL                 string
+	UpdatedAt           string
 }
 
 // LifecycleState returns a canonical label: "draft", "open", "merged", or "closed".

@@ -1,6 +1,7 @@
 package github
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -124,6 +125,41 @@ func findGH() (string, error) {
 
 // Get performs a conditional GET request against a GitHub API path (e.g. "repos/owner/repo/actions/runs").
 func (c *HTTPClient) Get(ctx context.Context, path, etag string) (Response, error) {
+	return c.doJSON(ctx, http.MethodGet, path, etag, nil)
+}
+
+// Post performs an HTTP POST request with a JSON payload against a GitHub REST API path.
+func (c *HTTPClient) Post(ctx context.Context, path string, payload any) (Response, error) {
+	return c.doJSON(ctx, http.MethodPost, path, "", payload)
+}
+
+// Put performs an HTTP PUT request with a JSON payload against a GitHub REST API path.
+func (c *HTTPClient) Put(ctx context.Context, path string, payload any) (Response, error) {
+	return c.doJSON(ctx, http.MethodPut, path, "", payload)
+}
+
+// GraphQL executes a GitHub GraphQL query with optional variables.
+func (c *HTTPClient) GraphQL(ctx context.Context, query string, variables map[string]any) (Response, error) {
+	reqBody := map[string]any{
+		"query":     query,
+		"variables": variables,
+	}
+	resp, err := c.doJSON(ctx, http.MethodPost, "graphql", "", reqBody)
+	if err != nil {
+		return resp, err
+	}
+	var gqlErr struct {
+		Errors []struct {
+			Message string `json:"message"`
+		} `json:"errors"`
+	}
+	if unmarshalErr := json.Unmarshal(resp.Body, &gqlErr); unmarshalErr == nil && len(gqlErr.Errors) > 0 {
+		return resp, fmt.Errorf("GitHub GraphQL: %s", gqlErr.Errors[0].Message)
+	}
+	return resp, nil
+}
+
+func (c *HTTPClient) doJSON(ctx context.Context, method, path, etag string, payload any) (Response, error) {
 	select {
 	case c.sem <- struct{}{}:
 		defer func() { <-c.sem }()
@@ -131,18 +167,30 @@ func (c *HTTPClient) Get(ctx context.Context, path, etag string) (Response, erro
 		return Response{}, ctx.Err()
 	}
 
+	var bodyReader io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return Response{}, fmt.Errorf("encode request: %w", err)
+		}
+		bodyReader = bytes.NewReader(raw)
+	}
+
 	url := c.baseURL + "/" + strings.TrimLeft(path, "/")
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	req, err := http.NewRequestWithContext(ctx, method, url, bodyReader)
 	if err != nil {
 		return Response{}, fmt.Errorf("build request: %w", err)
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
 	req.Header.Set("User-Agent", "gh-ship")
 	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	if payload != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if c.token != "" {
 		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
-	if etag != "" {
+	if etag != "" && method == http.MethodGet {
 		req.Header.Set("If-None-Match", etag)
 	}
 
