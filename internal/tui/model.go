@@ -184,15 +184,38 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ", "r", "ctrl+r":
 		return m, m.ctrl.Refresh()
 
-	// Build navigation
+	// View & PR stage switching
+	case "v":
+		cmd := m.ctrl.ToggleView()
+		m.buildsScroll = 0
+		m.syncLogReset()
+		return m, cmd
+	case "t":
+		if m.ctrl.View == app.ViewPRs {
+			cmd := m.ctrl.TogglePRStage()
+			m.syncLogReset()
+			return m, cmd
+		}
+
+	// PR / Build navigation
 	case "j":
 		m.focusPanel = "builds"
-		cmd := m.ctrl.MoveBuild(1)
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.MovePR(1)
+		} else {
+			cmd = m.ctrl.MoveBuild(1)
+		}
 		m.syncLogReset()
 		return m, cmd
 	case "k":
 		m.focusPanel = "builds"
-		cmd := m.ctrl.MoveBuild(-1)
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.MovePR(-1)
+		} else {
+			cmd = m.ctrl.MoveBuild(-1)
+		}
 		m.syncLogReset()
 		return m, cmd
 	case "down":
@@ -201,7 +224,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.focusPanel = "builds"
-		cmd := m.ctrl.MoveBuild(1)
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.MovePR(1)
+		} else {
+			cmd = m.ctrl.MoveBuild(1)
+		}
 		m.syncLogReset()
 		return m, cmd
 	case "up":
@@ -210,7 +238,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.focusPanel = "builds"
-		cmd := m.ctrl.MoveBuild(-1)
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.MovePR(-1)
+		} else {
+			cmd = m.ctrl.MoveBuild(-1)
+		}
 		m.syncLogReset()
 		return m, cmd
 
@@ -272,24 +305,41 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.toggleWrap()
 	case "m":
 		m.focusPanel = "builds"
-		cmd := m.ctrl.ToggleMain()
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.TogglePROpen()
+		} else {
+			cmd = m.ctrl.ToggleMain()
+		}
 		m.syncLogReset()
 		return m, cmd
 	case "f":
 		m.focusPanel = "builds"
-		cmd := m.ctrl.ToggleBranch()
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.TogglePRMine()
+		} else {
+			cmd = m.ctrl.ToggleBranch()
+		}
 		m.syncLogReset()
 		return m, cmd
 	case "a":
 		m.focusPanel = "builds"
-		cmd := m.ctrl.ToggleRunning()
+		var cmd tea.Cmd
+		if m.ctrl.View == app.ViewPRs {
+			cmd = m.ctrl.TogglePRRunning()
+		} else {
+			cmd = m.ctrl.ToggleRunning()
+		}
 		m.syncLogReset()
 		return m, cmd
 	case "s":
-		m.focusPanel = "builds"
-		cmd := m.ctrl.ToggleSkipped()
-		m.syncLogReset()
-		return m, cmd
+		if m.ctrl.View == app.ViewBuilds {
+			m.focusPanel = "builds"
+			cmd := m.ctrl.ToggleSkipped()
+			m.syncLogReset()
+			return m, cmd
+		}
 
 	// Log scrolling
 	case "pgdown", "ctrl+d":
@@ -447,6 +497,39 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.repoQuery = ""
 			m.repoSelected = 0
 			return m, m.ctrl.FetchRepositories()
+		case HitToggleView:
+			cmd := m.ctrl.ToggleView()
+			m.buildsScroll = 0
+			m.syncLogReset()
+			return m, cmd
+		case HitSelectPR:
+			m.focusPanel = "builds"
+			cmd := m.ctrl.SelectPR(int(hb.IntVal))
+			m.syncLogReset()
+			return m, cmd
+		case HitSelectPRStage:
+			cmd := m.ctrl.SelectPRStage(hb.StrVal)
+			m.syncLogReset()
+			return m, cmd
+		case HitTogglePRStage:
+			cmd := m.ctrl.TogglePRStage()
+			m.syncLogReset()
+			return m, cmd
+		case HitTogglePROpen:
+			m.focusPanel = "builds"
+			cmd := m.ctrl.TogglePROpen()
+			m.syncLogReset()
+			return m, cmd
+		case HitTogglePRMine:
+			m.focusPanel = "builds"
+			cmd := m.ctrl.TogglePRMine()
+			m.syncLogReset()
+			return m, cmd
+		case HitTogglePRRunning:
+			m.focusPanel = "builds"
+			cmd := m.ctrl.TogglePRRunning()
+			m.syncLogReset()
+			return m, cmd
 		case HitToggleMain:
 			m.focusPanel = "builds"
 			cmd := m.ctrl.ToggleMain()
@@ -726,16 +809,34 @@ func (m *Model) renderMainView(w, h int) string {
 
 	remH := max(6, h-y)
 	_, hasBuild := m.ctrl.SelectedBuild()
+	_, hasPR := m.ctrl.SelectedPRPipeline()
+	hasSummary := hasBuild
+	if m.ctrl.View == app.ViewPRs {
+		hasSummary = hasPR
+	}
+
+	renderLeft := func(r Rect) string {
+		if m.ctrl.View == app.ViewPRs {
+			return m.renderPRsPanel(r, &m.hits)
+		}
+		return m.renderBuildsPanel(r, &m.hits)
+	}
+	renderSummary := func(r Rect) string {
+		if m.ctrl.View == app.ViewPRs {
+			return m.renderPRSummaryPanel(r, &m.hits)
+		}
+		return m.renderBuildPanel(r, &m.hits)
+	}
 
 	if wide {
 		buildsW := clampInt(int(float64(w)*0.25), 32, 42)
 		buildsRect := Rect{X: 0, Y: y, W: buildsW, H: remH}
 		m.regions.BuildsRect = buildsRect
-		leftCol := m.renderBuildsPanel(buildsRect, &m.hits)
+		leftCol := renderLeft(buildsRect)
 
 		rightW := w - buildsW
 		var rightCol string
-		if !hasBuild {
+		if !hasSummary {
 			rightCol = strings.Repeat(strings.Repeat(" ", rightW)+"\n", remH-1) + strings.Repeat(" ", rightW)
 		} else if m.tall {
 			logRect := Rect{X: buildsW, Y: y, W: rightW, H: remH}
@@ -743,7 +844,7 @@ func (m *Model) renderMainView(w, h int) string {
 			rightCol, _ = m.renderLogPanel(logRect, &m.hits)
 		} else {
 			buildH := 6
-			if m.ctrl.Previous.Present {
+			if hasBuild && m.ctrl.Previous.Present {
 				buildH = 7
 			}
 			jobsH := 0
@@ -757,7 +858,7 @@ func (m *Model) renderMainView(w, h int) string {
 
 			buildRect := Rect{X: buildsW, Y: y, W: rightW, H: buildH}
 			m.regions.BuildRect = buildRect
-			buildView := m.renderBuildPanel(buildRect, &m.hits)
+			buildView := renderSummary(buildRect)
 
 			jobsView := ""
 			if jobsH > 0 {
@@ -800,12 +901,12 @@ func (m *Model) renderMainView(w, h int) string {
 			case "builds":
 				r := Rect{X: 0, Y: y, W: w, H: remH}
 				m.regions.BuildsRect = r
-				pane = m.renderBuildsPanel(r, &m.hits)
+				pane = renderLeft(r)
 			case "jobs":
-				if !hasBuild {
+				if !hasSummary {
 					r := Rect{X: 0, Y: y, W: w, H: remH}
 					m.regions.BuildsRect = r
-					pane = m.renderBuildsPanel(r, &m.hits)
+					pane = renderLeft(r)
 				} else {
 					buildH := 6
 					if m.ctrl.Previous.Present {
@@ -818,7 +919,7 @@ func (m *Model) renderMainView(w, h int) string {
 					m.regions.BuildRect = br
 					m.regions.JobsRect = jr
 					pane = lipgloss.JoinVertical(lipgloss.Left,
-						m.renderBuildPanel(br, &m.hits),
+						renderSummary(br),
 						m.renderJobsPanel(jr, &m.hits),
 					)
 				}

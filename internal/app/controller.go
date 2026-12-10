@@ -115,10 +115,22 @@ func newStepLogCache() *stepLogCache {
 	}
 }
 
+// ViewMode selects between the PR lifecycle view (default) and the commit builds view.
+type ViewMode string
+
+const (
+	ViewPRs    ViewMode = "prs"
+	ViewBuilds ViewMode = "builds"
+
+	PostMergeGrace = 20 * time.Second
+)
+
 // Options configures a Controller instance.
 type Options struct {
 	Repo        string
 	SHA         string
+	PR          int
+	View        ViewMode
 	Demo        bool
 	NoNotify    bool
 	DisablePoll bool
@@ -132,6 +144,8 @@ type Controller struct {
 	client APIClient
 	opts   Options
 
+	View ViewMode
+
 	Repo            string
 	DefaultBranch   string
 	defaultBranchOf string
@@ -140,6 +154,26 @@ type Controller struct {
 	extraRuns []github.Run
 	AllBuilds []github.Build
 	Builds    []github.Build
+
+	AllPRs         []github.PullRequest
+	AllPRPipelines []github.PRPipeline
+	PRPipelines    []github.PRPipeline
+	SelectedPR     int
+	PRStage        string
+	prStagePinned  bool
+	wantPR         int
+	CurrentUser    string
+	userFetched    bool
+
+	PROpenOnly    bool
+	PRRunningOnly bool
+	PRMineOnly    bool
+
+	prExtraRuns   map[string][]github.Run
+	prShaFetched  map[string]bool
+	fetchingPRs   bool
+	prevPRMerged  map[int]bool
+	prevPostMerge map[int]string
 
 	SelectedKey   string
 	SelectedJobID int64
@@ -195,16 +229,31 @@ type Controller struct {
 
 // NewController constructs a Controller and normalizes initial repository/sha options.
 func NewController(client APIClient, opts Options) *Controller {
+	view := opts.View
+	if view == "" {
+		if opts.SHA != "" && opts.PR == 0 {
+			view = ViewBuilds
+		} else {
+			view = ViewPRs
+		}
+	}
 	c := &Controller{
-		client:       client,
-		opts:         opts,
-		SelectedStep: -1,
-		StepHeadings: make(map[int]string),
-		LineMarks:    make(map[int]LineMark),
-		jobsInFlight: make(map[int64]bool),
-		etags:        make(map[string]github.Response),
-		jobsOfRun:    make(map[int64]keptJobs),
-		stepLogs:     make(map[int64]*stepLogCache),
+		client:        client,
+		opts:          opts,
+		View:          view,
+		PRStage:       github.StageChecks,
+		wantPR:        opts.PR,
+		SelectedStep:  -1,
+		StepHeadings:  make(map[int]string),
+		LineMarks:     make(map[int]LineMark),
+		jobsInFlight:  make(map[int64]bool),
+		etags:         make(map[string]github.Response),
+		jobsOfRun:     make(map[int64]keptJobs),
+		stepLogs:      make(map[int64]*stepLogCache),
+		prExtraRuns:   make(map[string][]github.Run),
+		prShaFetched:  make(map[string]bool),
+		prevPRMerged:  make(map[int]bool),
+		prevPostMerge: make(map[int]string),
 	}
 	if opts.Repo != "" {
 		if validRepoRe.MatchString(opts.Repo) {
@@ -277,8 +326,18 @@ func (c *Controller) SelectedIndex() int {
 	return -1
 }
 
-// SelectedBuild returns the currently selected build.
+// SelectedBuild returns the currently selected build (for the active view and PR stage).
 func (c *Controller) SelectedBuild() (github.Build, bool) {
+	if c.View == ViewPRs {
+		p, ok := c.SelectedPRPipeline()
+		if !ok {
+			return github.Build{}, false
+		}
+		if c.PRStage == github.StagePostMerge {
+			return p.PostMerge, p.HasPostMerge
+		}
+		return p.Checks, p.HasChecks
+	}
 	idx := c.SelectedIndex()
 	if idx < 0 {
 		return github.Build{}, false
@@ -375,6 +434,27 @@ type reposPageMsg struct {
 	err       error
 }
 
+type prsMsg struct {
+	repo string
+	path string
+	resp github.Response
+	prs  []github.PullRequest
+	err  error
+}
+
+type prShaRunsMsg struct {
+	repo string
+	sha  string
+	path string
+	resp github.Response
+	runs []github.Run
+	err  error
+}
+
+type currentUserMsg struct {
+	login string
+}
+
 // PollTickMsg triggers a scheduled background poll when its seq matches Controller.pollSeq.
 type PollTickMsg struct {
 	Seq int
@@ -411,7 +491,43 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			}
 		}
 		c.applyRuns(m.runs)
-		return tea.Batch(c.fetchCommit(), c.fetchJobs(), c.schedulePoll()), true
+		return tea.Batch(c.fetchCommit(), c.fetchPRMissingRuns(), c.fetchJobs(), c.schedulePoll()), true
+
+	case prsMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.fetchingPRs = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.Error = m.err.Error()
+			return nil, true
+		}
+		c.recordETag(m.path, m.resp)
+		c.applyPullRequests(m.prs)
+		return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs()), true
+
+	case prShaRunsMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err == nil {
+			c.recordETag(m.path, m.resp)
+			c.prExtraRuns[m.sha] = m.runs
+			c.rebuild()
+			return c.fetchJobs(), true
+		}
+		return nil, true
+
+	case currentUserMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		if m.login != "" {
+			c.CurrentUser = m.login
+			c.filterPRs()
+			return c.fetchJobs(), true
+		}
+		return nil, true
 
 	case commitRunsMsg:
 		c.inFlight = max(0, c.inFlight-1)
@@ -545,7 +661,7 @@ func (c *Controller) schedulePoll() tea.Cmd {
 	c.pollSeq++
 	seq := c.pollSeq
 	interval := IdlePollInterval
-	if c.ActiveCount() > 0 {
+	if c.ActiveCount() > 0 || c.HasWaitingPostMerge() {
 		interval = ActivePollInterval
 	}
 	return tea.Tick(interval, func(time.Time) tea.Msg {
@@ -585,6 +701,14 @@ func (c *Controller) Refresh() tea.Cmd {
 	var cmds []tea.Cmd
 	if cmd := c.fetchDefaultBranch(); cmd != nil {
 		cmds = append(cmds, cmd)
+	}
+	if cmd := c.fetchPullRequests(); cmd != nil {
+		cmds = append(cmds, cmd)
+	}
+	if c.PRMineOnly && !c.userFetched {
+		if cmd := c.fetchCurrentUser(); cmd != nil {
+			cmds = append(cmds, cmd)
+		}
 	}
 
 	repo := c.Repo

@@ -181,6 +181,63 @@ func ParseDefaultBranch(raw []byte) string {
 	return payload.DefaultBranch
 }
 
+// ParseUserLogin decodes the authenticated user's login from GET /user.
+func ParseUserLogin(raw []byte) string {
+	var payload struct {
+		Login string `json:"login"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return ""
+	}
+	return payload.Login
+}
+
+// ParsePullRequests decodes a page of pull requests from repos/{owner}/{repo}/pulls.
+func ParsePullRequests(raw []byte) ([]PullRequest, error) {
+	var payload []struct {
+		Number  int    `json:"number"`
+		Title   string `json:"title"`
+		State   string `json:"state"`
+		Draft   bool   `json:"draft"`
+		HTMLURL string `json:"html_url"`
+		User    struct {
+			Login string `json:"login"`
+		} `json:"user"`
+		Head struct {
+			Ref string `json:"ref"`
+			SHA string `json:"sha"`
+		} `json:"head"`
+		Base struct {
+			Ref string `json:"ref"`
+		} `json:"base"`
+		MergedAt       string `json:"merged_at"`
+		MergeCommitSHA string `json:"merge_commit_sha"`
+		UpdatedAt      string `json:"updated_at"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("GitHub sent pull requests that aren't JSON: %w", err)
+	}
+	prs := make([]PullRequest, 0, len(payload))
+	for _, pr := range payload {
+		prs = append(prs, PullRequest{
+			Number:         pr.Number,
+			Title:          pr.Title,
+			State:          pr.State,
+			Draft:          pr.Draft,
+			Merged:         pr.MergedAt != "",
+			Author:         pr.User.Login,
+			HeadRef:        pr.Head.Ref,
+			HeadSHA:        pr.Head.SHA,
+			BaseRef:        pr.Base.Ref,
+			MergedAt:       pr.MergedAt,
+			MergeCommitSHA: pr.MergeCommitSHA,
+			URL:            pr.HTMLURL,
+			UpdatedAt:      pr.UpdatedAt,
+		})
+	}
+	return prs, nil
+}
+
 // RepoFromRemote extracts "owner/name" from a GitHub git remote URL.
 func RepoFromRemote(url string) string {
 	m := remoteRe.FindStringSubmatch(strings.TrimSpace(url))

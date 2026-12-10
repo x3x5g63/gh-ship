@@ -6,6 +6,7 @@ import (
 	"math"
 	"slices"
 	"strings"
+	"time"
 )
 
 func isBuildEvent(event string) bool {
@@ -76,68 +77,122 @@ func RollupBuilds(runs []Run) []Build {
 
 	out := make([]Build, 0, len(order))
 	for _, key := range order {
-		members := slices.Clone(grouped[key])
-		// Oldest first so the jobs of a build read in the order they started.
-		slices.SortStableFunc(members, func(a, b Run) int {
-			return cmp.Compare(Ms(a.StartedAt), Ms(b.StartedAt))
-		})
-		state, failing := rollUp(members)
+		out = append(out, rollupMembers(key, grouped[key]))
+	}
+	return out
+}
 
-		var lead Run
-		hasLead := false
-		var started, ended string
-		var workflows []string
-		ids := make([]int64, 0, len(members))
-		for _, r := range members {
-			ids = append(ids, r.ID)
-			if r.State == "skipped" && state != "skipped" {
-				continue
-			}
-			if r.Workflow != "" && !slices.Contains(workflows, r.Workflow) {
-				workflows = append(workflows, r.Workflow)
-			}
-			// Lead run: failed first, then active if lead isn't failed/active, else first.
-			if !hasLead ||
-				(r.State == "failure" && lead.State != "failure") ||
-				(IsActive(r.State) && !IsActive(lead.State) && lead.State != "failure") {
-				lead = r
-				hasLead = true
-			}
-			if started == "" || Ms(r.StartedAt) < Ms(started) {
-				started = r.StartedAt
-			}
-			if ended == "" || Ms(r.UpdatedAt) > Ms(ended) {
-				ended = r.UpdatedAt
+func rollupMembers(key string, rawMembers []Run) Build {
+	members := slices.Clone(rawMembers)
+	// Oldest first so the jobs of a build read in the order they started.
+	slices.SortStableFunc(members, func(a, b Run) int {
+		return cmp.Compare(Ms(a.StartedAt), Ms(b.StartedAt))
+	})
+	state, failing := rollUp(members)
+
+	var lead Run
+	hasLead := false
+	var started, ended string
+	var workflows []string
+	ids := make([]int64, 0, len(members))
+	for _, r := range members {
+		ids = append(ids, r.ID)
+		if r.State == "skipped" && state != "skipped" {
+			continue
+		}
+		if r.Workflow != "" && !slices.Contains(workflows, r.Workflow) {
+			workflows = append(workflows, r.Workflow)
+		}
+		// Lead run: failed first, then active if lead isn't failed/active, else first.
+		if !hasLead ||
+			(r.State == "failure" && lead.State != "failure") ||
+			(IsActive(r.State) && !IsActive(lead.State) && lead.State != "failure") {
+			lead = r
+			hasLead = true
+		}
+		if started == "" || Ms(r.StartedAt) < Ms(started) {
+			started = r.StartedAt
+		}
+		if ended == "" || Ms(r.UpdatedAt) > Ms(ended) {
+			ended = r.UpdatedAt
+		}
+	}
+
+	active := IsActive(state)
+	first := members[0]
+	endedAt := ""
+	seconds := 0
+	if !active {
+		endedAt = ended
+		seconds = SecondsBetween(started, ended)
+	}
+	return Build{
+		Key:       key,
+		IsBuild:   !strings.HasPrefix(key, "run:"),
+		SHA:       first.SHA,
+		FullSHA:   first.FullSHA,
+		Title:     lead.Title,
+		Branch:    lead.Branch,
+		Event:     lead.Event,
+		Actor:     lead.Actor,
+		URL:       lead.URL,
+		State:     state,
+		Failing:   failing && active,
+		StartedAt: started,
+		EndedAt:   endedAt,
+		Seconds:   seconds,
+		Workflows: workflows,
+		RunIDs:    ids,
+		Runs:      members,
+	}
+}
+
+// AssemblePRPipelines associates pull requests with their pre-merge checks and post-merge runs.
+func AssemblePRPipelines(prs []PullRequest, runs []Run, now time.Time, postMergeGrace time.Duration) []PRPipeline {
+	bySHA := make(map[string][]Run)
+	for _, r := range runs {
+		if r.FullSHA != "" && isBuildEvent(r.Event) {
+			bySHA[r.FullSHA] = append(bySHA[r.FullSHA], r)
+		}
+	}
+
+	out := make([]PRPipeline, 0, len(prs))
+	for _, pr := range prs {
+		p := PRPipeline{PR: pr}
+		mergedMs := Ms(pr.MergedAt)
+
+		var checkRuns []Run
+		var postRuns []Run
+
+		for _, r := range bySHA[pr.HeadSHA] {
+			// When a PR is merged, pull_request(closed) workflows start at/after merged_at on HeadSHA.
+			if mergedMs > 0 && Ms(r.StartedAt) >= mergedMs {
+				postRuns = append(postRuns, r)
+			} else {
+				checkRuns = append(checkRuns, r)
 			}
 		}
-
-		active := IsActive(state)
-		first := members[0]
-		endedAt := ""
-		seconds := 0
-		if !active {
-			endedAt = ended
-			seconds = SecondsBetween(started, ended)
+		if mergedMs > 0 && pr.MergeCommitSHA != "" && pr.MergeCommitSHA != pr.HeadSHA {
+			postRuns = append(postRuns, bySHA[pr.MergeCommitSHA]...)
 		}
-		out = append(out, Build{
-			Key:       key,
-			IsBuild:   !strings.HasPrefix(key, "run:"),
-			SHA:       first.SHA,
-			FullSHA:   first.FullSHA,
-			Title:     lead.Title,
-			Branch:    lead.Branch,
-			Event:     lead.Event,
-			Actor:     lead.Actor,
-			URL:       lead.URL,
-			State:     state,
-			Failing:   failing && active,
-			StartedAt: started,
-			EndedAt:   endedAt,
-			Seconds:   seconds,
-			Workflows: workflows,
-			RunIDs:    ids,
-			Runs:      members,
-		})
+
+		if len(checkRuns) > 0 {
+			b := rollupMembers(fmt.Sprintf("pr:%d:checks", pr.Number), checkRuns)
+			b.IsBuild = true
+			p.Checks = b
+			p.HasChecks = true
+		}
+		if len(postRuns) > 0 {
+			b := rollupMembers(fmt.Sprintf("pr:%d:post", pr.Number), postRuns)
+			b.IsBuild = true
+			p.PostMerge = b
+			p.HasPostMerge = true
+		} else if pr.Merged && mergedMs > 0 {
+			if mergedTime, ok := ParseTime(pr.MergedAt); ok && now.Sub(mergedTime) < postMergeGrace {
+				p.WaitingPostMerge = true
+			}
+		}
+		out = append(out, p)
 	}
 	return out
 }

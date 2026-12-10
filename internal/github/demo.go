@@ -54,6 +54,7 @@ type demoBuild struct {
 }
 
 var demoBuilds = []demoBuild{
+	{15, "Add mobile Apple Pay button", "apple-pay", "9a2d5ef", "mira", "pull_request", "running", 75, 0.98},
 	{14, "Add gift cards to checkout", "main", "4f1c2ab", "mira", "push", "running", 192, 1.03},
 	{13, "Show order totals with tax", "order-totals", "b83e01d", "tomas", "pull_request", "failure", 26 * 60, 1.0},
 	{12, "Fix rounding in shipping costs", "main", "0d7b3e9", "mira", "push", "success", 58 * 60, 0.97},
@@ -689,14 +690,69 @@ func (d *DemoClient) repositoriesJSON() []byte {
 	return raw
 }
 
+func (d *DemoClient) pullRequestsJSON() []byte {
+	padSHA := func(short string) string {
+		return short + "0e7d91c5a3b8f6240d17c9e2ab45f3068"
+	}
+	type prSpec struct {
+		number   int
+		title    string
+		state    string
+		draft    bool
+		author   string
+		headRef  string
+		headSHA  string
+		baseRef  string
+		merged   bool
+		mergeSHA string
+		agoSec   int
+	}
+	list := []prSpec{
+		{15, "Add mobile Apple Pay button", "open", false, "mira", "apple-pay", "9a2d5ef", "main", false, "", 75},
+		{14, "Add gift cards to checkout", "closed", false, "mira", "gift-cards", "c07a3de", "main", true, "4f1c2ab", 192},
+		{13, "Show order totals with tax", "open", false, "tomas", "order-totals", "b83e01d", "main", false, "", 26 * 60},
+		{11, "Bump rails from 8.1.1 to 8.1.2", "closed", false, "dependabot", "dependabot/bundler/rails-8.1.2", "e2a94c7", "main", true, "0d7b3e9", 59 * 60},
+		{10, "Experimental GraphQL storefront API", "closed", false, "tomas", "graphql-api", "dead001", "main", false, "", 160 * 60},
+	}
+	out := make([]map[string]any, 0, len(list))
+	for _, p := range list {
+		var mergedAt, mergeCommit any
+		if p.merged {
+			mergedAt = demoISO(d.origin.Add(-time.Duration(p.agoSec) * time.Second))
+			mergeCommit = padSHA(p.mergeSHA)
+		}
+		out = append(out, map[string]any{
+			"number":           p.number,
+			"title":            p.title,
+			"state":            p.state,
+			"draft":            p.draft,
+			"html_url":         fmt.Sprintf("%s/pull/%d", demoWebURL, p.number),
+			"user":             map[string]any{"login": p.author},
+			"head":             map[string]any{"ref": p.headRef, "sha": padSHA(p.headSHA)},
+			"base":             map[string]any{"ref": p.baseRef},
+			"merged_at":        mergedAt,
+			"merge_commit_sha": mergeCommit,
+			"updated_at":       demoISO(d.origin.Add(-time.Duration(p.agoSec) * time.Second)),
+		})
+	}
+	raw, _ := json.Marshal(out)
+	return raw
+}
+
 // Respond resolves a GitHub REST API path against the simulated demo dataset at `now`.
 func (d *DemoClient) Respond(path string, now time.Time) ([]byte, bool) {
 	bare, query, _ := strings.Cut(path, "?")
 	bare = strings.TrimLeft(bare, "/")
 	parts := strings.Split(bare, "/")
 
+	if bare == "user" {
+		return []byte(`{"login":"mira"}`), true
+	}
 	if bare == "user/repos" {
 		return d.repositoriesJSON(), true
+	}
+	if strings.HasSuffix(bare, "/pulls") {
+		return d.pullRequestsJSON(), true
 	}
 	if strings.HasSuffix(bare, "/logs") {
 		stepsIdx := -1

@@ -43,16 +43,7 @@ func (c *Controller) applyRuns(runs []github.Run) {
 }
 
 func (c *Controller) rebuild() {
-	runs := slices.Clone(c.listRuns)
-	seen := make(map[int64]struct{}, len(runs))
-	for _, r := range runs {
-		seen[r.ID] = struct{}{}
-	}
-	for _, r := range c.extraRuns {
-		if _, ok := seen[r.ID]; !ok {
-			runs = append(runs, r)
-		}
-	}
+	runs := c.allMergedRuns()
 
 	c.AllBuilds = github.RollupBuilds(runs)
 	for i := range c.AllBuilds {
@@ -64,7 +55,9 @@ func (c *Controller) rebuild() {
 			c.AllBuilds[i].Usual = usual.Typical
 		}
 	}
+	c.rebuildPRs(runs)
 	c.filterBuilds()
+	c.filterPRs()
 }
 
 func (c *Controller) filterBuilds() {
@@ -112,9 +105,13 @@ func (c *Controller) filterBuilds() {
 	}
 	if key != c.SelectedKey {
 		c.SelectedKey = key
-		c.clearJob()
+		if c.View == ViewBuilds {
+			c.clearJob()
+		}
 	}
-	c.rebuildJobs()
+	if c.View == ViewBuilds {
+		c.rebuildJobs()
+	}
 }
 
 func (c *Controller) clearJob() {
@@ -799,6 +796,16 @@ func (c *Controller) Show(asked, sha string) tea.Cmd {
 		c.Builds = nil
 		c.jobsOfRun = make(map[int64]keptJobs)
 		c.stepLogs = make(map[int64]*stepLogCache)
+		c.AllPRs = nil
+		c.AllPRPipelines = nil
+		c.PRPipelines = nil
+		c.SelectedPR = 0
+		c.PRStage = github.StageChecks
+		c.prStagePinned = false
+		c.prExtraRuns = make(map[string][]github.Run)
+		c.prShaFetched = make(map[string]bool)
+		c.prevPRMerged = make(map[int]bool)
+		c.prevPostMerge = make(map[int]string)
 		c.DefaultBranch = ""
 		c.defaultBranchOf = ""
 		c.etags = make(map[string]github.Response)
@@ -906,7 +913,15 @@ func (c *Controller) ShareURL() string {
 		cp := job
 		jobPtr = &cp
 	}
-	return github.ShareURL(c.Repo, jobPtr, run)
+	if u := github.ShareURL(c.Repo, jobPtr, run); u != "" {
+		return u
+	}
+	if c.View == ViewPRs {
+		if p, ok := c.SelectedPRPipeline(); ok {
+			return p.PR.URL
+		}
+	}
+	return ""
 }
 
 // OpenURL returns the GitHub URL anchored to the currently selected step if any.

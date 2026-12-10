@@ -249,7 +249,67 @@ func TestDemoClientResponds(t *testing.T) {
 		t.Fatalf("DemoClient ParseRuns failed: len=%d err=%v", len(runs), err)
 	}
 	builds := RollupBuilds(runs)
-	if len(builds) != 15 {
-		t.Fatalf("demo builds len = %d, want 15 (14 commits + 1 schedule)", len(builds))
+	if len(builds) != 16 {
+		t.Fatalf("demo builds len = %d, want 16 (15 commits + 1 schedule)", len(builds))
+	}
+
+	prResp, err := demo.Get(t.Context(), "repos/acme/storefront/pulls?state=all", "")
+	if err != nil {
+		t.Fatalf("DemoClient pulls error: %v", err)
+	}
+	prs, err := ParsePullRequests(prResp.Body)
+	if err != nil || len(prs) != 5 {
+		t.Fatalf("DemoClient ParsePullRequests len=%d err=%v", len(prs), err)
+	}
+
+	pipelines := AssemblePRPipelines(prs, runs, time.Now(), 20*time.Second)
+	if len(pipelines) != 5 {
+		t.Fatalf("pipelines len = %d, want 5", len(pipelines))
+	}
+	// PR #14 is merged and its merge_commit_sha post-merge deploy on main is running.
+	if pipelines[1].PR.Number != 14 || !pipelines[1].HasChecks || !pipelines[1].HasPostMerge || pipelines[1].PostMerge.State != "running" {
+		t.Fatalf("unexpected PR #14 pipeline: %+v", pipelines[1])
+	}
+}
+
+func TestAssemblePRPipelinesSplitsClosedRunsAndGraceWindow(t *testing.T) {
+	now := time.Date(2026, 11, 25, 10, 0, 10, 0, time.UTC)
+	mergedAt := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
+
+	prs := []PullRequest{
+		{
+			Number:         101,
+			Title:          "Cleanup workflow on close",
+			State:          "closed",
+			Merged:         true,
+			HeadSHA:        "head111",
+			MergeCommitSHA: "merge222",
+			MergedAt:       mergedAt,
+		},
+		{
+			Number:         102,
+			Title:          "Just merged awaiting dispatch",
+			State:          "closed",
+			Merged:         true,
+			HeadSHA:        "head333",
+			MergeCommitSHA: "merge444",
+			MergedAt:       mergedAt,
+		},
+	}
+	runs := []Run{
+		{ID: 1, FullSHA: "head111", Event: "pull_request", State: "success", StartedAt: "2026-11-25T09:50:00Z", UpdatedAt: "2026-11-25T09:55:00Z"},
+		{ID: 2, FullSHA: "head111", Event: "pull_request", State: "running", StartedAt: "2026-11-25T10:00:02Z", UpdatedAt: "2026-11-25T10:00:08Z"},
+		{ID: 3, FullSHA: "merge222", Event: "push", State: "running", StartedAt: "2026-11-25T10:00:03Z", UpdatedAt: "2026-11-25T10:00:08Z"},
+	}
+
+	pipelines := AssemblePRPipelines(prs, runs, now, 20*time.Second)
+	if !pipelines[0].HasChecks || pipelines[0].Checks.State != "success" || len(pipelines[0].Checks.Runs) != 1 {
+		t.Fatalf("PR #101 checks should stay isolated from post-merge runs: %+v", pipelines[0].Checks)
+	}
+	if !pipelines[0].HasPostMerge || len(pipelines[0].PostMerge.Runs) != 2 || pipelines[0].PostMerge.State != "running" {
+		t.Fatalf("PR #101 post-merge should combine push(merge) + pull_request(closed): %+v", pipelines[0].PostMerge)
+	}
+	if !pipelines[1].WaitingPostMerge || pipelines[1].HasPostMerge {
+		t.Fatalf("PR #102 should be in WaitingPostMerge grace window: %+v", pipelines[1])
 	}
 }

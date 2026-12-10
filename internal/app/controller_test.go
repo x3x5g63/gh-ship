@@ -47,14 +47,15 @@ func TestControllerWithDemoClient(t *testing.T) {
 	demo := github.NewDemoClient(time.Now())
 	ctrl := NewController(demo, Options{
 		Repo:        "acme/storefront",
+		View:        ViewBuilds,
 		Demo:        true,
 		NoNotify:    true,
 		DisablePoll: true,
 	})
 	drainCmds(t, ctrl, ctrl.Init())
 
-	if len(ctrl.Builds) != 15 {
-		t.Fatalf("expected 15 demo builds, got %d", len(ctrl.Builds))
+	if len(ctrl.Builds) != 16 {
+		t.Fatalf("expected 16 demo builds, got %d", len(ctrl.Builds))
 	}
 	if !ctrl.Estimate.Active || !ctrl.Estimate.Known {
 		t.Fatalf("expected active build with known estimate: %+v", ctrl.Estimate)
@@ -64,7 +65,7 @@ func TestControllerWithDemoClient(t *testing.T) {
 	}
 
 	// Move to the failed PR build (#13) and check auto-selected failed job + failures.
-	drainCmds(t, ctrl, ctrl.MoveBuild(1))
+	drainCmds(t, ctrl, ctrl.MoveBuild(2))
 	b, ok := ctrl.SelectedBuild()
 	if !ok || b.State != "failure" {
 		t.Fatalf("expected failed build selected, got %+v", b)
@@ -95,12 +96,73 @@ func TestControllerWithDemoClient(t *testing.T) {
 
 	// Filters: MainOnly, RunningOnly
 	drainCmds(t, ctrl, ctrl.ToggleMain())
-	if !ctrl.MainOnly() || len(ctrl.Builds) >= 15 {
+	if !ctrl.MainOnly() || len(ctrl.Builds) >= 16 {
 		t.Fatalf("expected filtered main builds, got %d", len(ctrl.Builds))
 	}
 	drainCmds(t, ctrl, ctrl.ToggleMain())
 	drainCmds(t, ctrl, ctrl.ToggleRunning())
-	if !ctrl.RunningOnly || len(ctrl.Builds) > 2 {
+	if !ctrl.RunningOnly || len(ctrl.Builds) > 3 {
 		t.Fatalf("expected running filter active, got %d", len(ctrl.Builds))
+	}
+}
+
+func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := NewController(demo, Options{
+		Repo:        "acme/storefront",
+		Demo:        true,
+		NoNotify:    true,
+		DisablePoll: true,
+	})
+	if ctrl.View != ViewPRs {
+		t.Fatalf("expected default ViewPRs, got %q", ctrl.View)
+	}
+	drainCmds(t, ctrl, ctrl.Init())
+
+	if len(ctrl.PRPipelines) != 5 {
+		t.Fatalf("expected 5 demo PR pipelines, got %d", len(ctrl.PRPipelines))
+	}
+	// Move to merged PR #14: auto-focuses Post-Merge stage on main, [t] switches to PR Checks.
+	drainCmds(t, ctrl, ctrl.SelectPR(14))
+	if ctrl.PRStage != github.StagePostMerge {
+		t.Fatalf("expected merged PR #14 to default to Post-Merge stage, got %q", ctrl.PRStage)
+	}
+	postBuild, ok := ctrl.SelectedBuild()
+	if !ok || postBuild.State != "running" || postBuild.SHA != "4f1c2ab" {
+		t.Fatalf("expected Post-Merge build 4f1c2ab running, got %+v", postBuild)
+	}
+	drainCmds(t, ctrl, ctrl.TogglePRStage())
+	if ctrl.PRStage != github.StageChecks {
+		t.Fatalf("expected TogglePRStage to switch to StageChecks, got %q", ctrl.PRStage)
+	}
+	checksBuild, ok := ctrl.SelectedBuild()
+	if !ok || checksBuild.State != "success" || checksBuild.SHA != "c07a3de" {
+		t.Fatalf("expected PR Checks build c07a3de passed, got %+v", checksBuild)
+	}
+
+	// Simulate open -> merged transition on PR #15 and verify automatic handoff to Post-Merge.
+	ctrl.SelectPR(15)
+	if ctrl.PRStage != github.StageChecks {
+		t.Fatalf("expected open PR #15 on StageChecks, got %q", ctrl.PRStage)
+	}
+	mergedPRs := append([]github.PullRequest(nil), ctrl.AllPRs...)
+	mergedPRs[0].State = "closed"
+	mergedPRs[0].Merged = true
+	mergedPRs[0].MergedAt = time.Now().UTC().Format(time.RFC3339)
+	mergedPRs[0].MergeCommitSHA = "newmerge123"
+	ctrl.applyPullRequests(mergedPRs)
+	if ctrl.PRStage != github.StagePostMerge {
+		t.Fatalf("expected auto-handoff to StagePostMerge upon merge, got %q", ctrl.PRStage)
+	}
+
+	// PR filters: open, mine (@mira), active
+	drainCmds(t, ctrl, ctrl.TogglePROpen())
+	if len(ctrl.PRPipelines) >= 5 {
+		t.Fatalf("expected open filter to hide closed unmerged PRs, got %d", len(ctrl.PRPipelines))
+	}
+	drainCmds(t, ctrl, ctrl.TogglePROpen())
+	drainCmds(t, ctrl, ctrl.TogglePRMine())
+	if ctrl.CurrentUser != "mira" {
+		t.Fatalf("expected CurrentUser mira, got %q", ctrl.CurrentUser)
 	}
 }

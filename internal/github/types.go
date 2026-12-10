@@ -105,6 +105,52 @@ type Repository struct {
 	Typed       bool // Synthetic entry for an arbitrary owner/name typed by the user.
 }
 
+const (
+	StageChecks    = "checks"
+	StagePostMerge = "post_merge"
+)
+
+// PullRequest represents a GitHub pull request with its head and merge commits.
+type PullRequest struct {
+	Number         int
+	Title          string
+	State          string // open, closed
+	Draft          bool
+	Merged         bool
+	Author         string
+	HeadRef        string
+	HeadSHA        string
+	BaseRef        string
+	MergedAt       string
+	MergeCommitSHA string
+	URL            string
+	UpdatedAt      string
+}
+
+// LifecycleState returns a canonical label: "draft", "open", "merged", or "closed".
+func (p PullRequest) LifecycleState() string {
+	if p.Merged || p.MergedAt != "" {
+		return "merged"
+	}
+	if p.State == "closed" {
+		return "closed"
+	}
+	if p.Draft {
+		return "draft"
+	}
+	return "open"
+}
+
+// PRPipeline binds a PullRequest to its pre-merge checks and post-merge pipeline builds.
+type PRPipeline struct {
+	PR               PullRequest
+	Checks           Build
+	HasChecks        bool
+	PostMerge        Build
+	HasPostMerge     bool
+	WaitingPostMerge bool
+}
+
 // State maps GitHub Actions status and conclusion strings into Omaci's canonical state.
 func State(status, conclusion string) string {
 	if status == "in_progress" {

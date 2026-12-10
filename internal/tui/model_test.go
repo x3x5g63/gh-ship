@@ -50,15 +50,36 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	wideView := m.View()
-	for _, want := range []string{"gh-ship", "acme/storefront", "builds", "build", "jobs", "steps", "log"} {
-		if !strings.Contains(wideView, want) {
-			t.Fatalf("wide view missing %q", want)
+	// Default view is PRs with two-stage switcher.
+	prView := m.View()
+	for _, want := range []string{"gh-ship", "acme/storefront", "prs", "PR Checks", "Post-Merge", "jobs", "steps", "log"} {
+		if !strings.Contains(prView, want) {
+			t.Fatalf("default PR view missing %q", want)
 		}
 	}
 
-	// Move to failed build via 'j', then toggle tall log 'z', help '?', and repo menu 'g'.
+	// Move to PR #14 (merged) via 'j', verify Post-Merge stage active and [t] switches to PR Checks.
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	if ctrl.SelectedPR != 14 || ctrl.PRStage != github.StagePostMerge {
+		t.Fatalf("expected PR #14 Post-Merge after j, got #%d stage=%s", ctrl.SelectedPR, ctrl.PRStage)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'t'}})
+	drainModelCmds(t, m, cmd)
+	if ctrl.PRStage != github.StageChecks {
+		t.Fatalf("expected PR Checks after 't', got %s", ctrl.PRStage)
+	}
+
+	// Switch to Builds view via 'v' and move to failed build.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
+	drainModelCmds(t, m, cmd)
+	wideView := m.View()
+	if !strings.Contains(wideView, "builds") || !strings.Contains(wideView, "build") {
+		t.Fatalf("builds view missing expected panels:\n%s", wideView)
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	failView := m.View()
 	if !strings.Contains(failView, "2 failures") {
@@ -81,7 +102,7 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	helpView := m.View()
-	if !m.helpVisible || !strings.Contains(helpView, "next build") || !strings.Contains(helpView, "gh-ship") {
+	if !m.helpVisible || !strings.Contains(helpView, "switch pr checks") || !strings.Contains(helpView, "gh-ship") {
 		t.Fatal("expected help modal composited over background TUI on '?'")
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})

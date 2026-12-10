@@ -48,6 +48,13 @@ const (
 	HitFollowEnd
 	HitFocusPanel
 	HitDismissModal
+	HitToggleView
+	HitSelectPR
+	HitSelectPRStage
+	HitTogglePRStage
+	HitTogglePROpen
+	HitTogglePRMine
+	HitTogglePRRunning
 )
 
 // Hitbox maps a screen rectangle to an action and optional payload.
@@ -115,14 +122,38 @@ func (m *Model) renderTopBar(width int, hits *[]Hitbox) string {
 		text   string
 		action HitAction
 	}
+	viewLabel := "prs"
+	if c.View == app.ViewBuilds {
+		viewLabel = "builds"
+	}
+
 	leftSegs := []segment{
 		{StyleAccentBd.Render("gh-ship"), HitNone},
 		{RenderKeycap("g", repoLbl, true), HitRepoMenu},
+		{RenderKeycap("v", viewLabel, true), HitToggleView},
 		{StyleDim.Render("filter"), HitNone},
-		{RenderToggle("m", mainLbl, c.MainOnly(), true), HitToggleMain},
-		{RenderToggle("f", branchLbl, c.BranchFilter != "" && !c.MainOnly(), branchActive), HitToggleBranch},
-		{RenderToggle("a", runLbl, c.RunningOnly, c.ActiveCount() > 0 || c.RunningOnly), HitToggleRunning},
-		{RenderToggle("s", "skipped", c.ShowSkipped, true), HitToggleSkipped},
+	}
+	if c.View == app.ViewPRs {
+		mineLbl := "mine"
+		if c.CurrentUser != "" {
+			mineLbl = "@" + c.CurrentUser
+		}
+		prRunLbl := "active"
+		if ac := c.PRActiveCount(); ac > 0 {
+			prRunLbl = fmt.Sprintf("%d active", ac)
+		}
+		leftSegs = append(leftSegs,
+			segment{RenderToggle("m", "open", c.PROpenOnly, true), HitTogglePROpen},
+			segment{RenderToggle("f", mineLbl, c.PRMineOnly, true), HitTogglePRMine},
+			segment{RenderToggle("a", prRunLbl, c.PRRunningOnly, c.PRActiveCount() > 0 || c.PRRunningOnly), HitTogglePRRunning},
+		)
+	} else {
+		leftSegs = append(leftSegs,
+			segment{RenderToggle("m", mainLbl, c.MainOnly(), true), HitToggleMain},
+			segment{RenderToggle("f", branchLbl, c.BranchFilter != "" && !c.MainOnly(), branchActive), HitToggleBranch},
+			segment{RenderToggle("a", runLbl, c.RunningOnly, c.ActiveCount() > 0 || c.RunningOnly), HitToggleRunning},
+			segment{RenderToggle("s", "skipped", c.ShowSkipped, true), HitToggleSkipped},
+		)
 	}
 
 	var rightSegs []segment
@@ -179,10 +210,14 @@ func (m *Model) renderTopBar(width int, hits *[]Hitbox) string {
 }
 
 func (m *Model) renderCompactTabs(width int, hits *[]Hitbox) string {
+	firstTab := "prs"
+	if m.ctrl.View == app.ViewBuilds {
+		firstTab = "builds"
+	}
 	tabs := []struct {
 		key, name, panel string
 	}{
-		{"1", "builds", "builds"},
+		{"1", firstTab, "builds"},
 		{"2", "jobs", "jobs"},
 		{"3", "steps", "steps"},
 		{"4", "log", "log"},
@@ -523,7 +558,17 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 	gap2 := max(1, innerW-lipgloss.Width(metaStr)-lipgloss.Width(failWarn))
 	row2 := metaStr + strings.Repeat(" ", gap2) + failWarn
 
-	// Row 3: ETA bar + Sparkline
+	lines := []string{row1, row2}
+	lines = append(lines, m.renderBuildMetricsRows(rect, build, basis, len(lines), true, hits)...)
+	return RenderPanel("build", note, corner, cornerColor, rect.W, rect.H, false, nil, strings.Join(lines, "\n"))
+}
+
+func (m *Model) renderBuildMetricsRows(rect Rect, build github.Build, basis string, rowOffset int, showPrev bool, hits *[]Hitbox) []string {
+	c := m.ctrl
+	innerW := max(20, rect.W-2)
+	now := time.Now()
+
+	// ETA bar + Sparkline
 	e := c.Estimate
 	sparkVisible := len(c.History) > 1
 	sparkStr := ""
@@ -559,17 +604,19 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 	if sparkVisible {
 		gap3 := max(2, innerW-lipgloss.Width(etaBar)-sparkW)
 		sparkX := rect.X + 1 + lipgloss.Width(etaBar) + gap3
-		for i, pt := range c.History {
-			*hits = append(*hits, Hitbox{
-				Rect:   Rect{X: sparkX + i, Y: rect.Y + 3, W: 1, H: 1},
-				Action: HitSelectBuild,
-				StrVal: pt.Key,
-			})
+		if c.View == app.ViewBuilds {
+			for i, pt := range c.History {
+				*hits = append(*hits, Hitbox{
+					Rect:   Rect{X: sparkX + i, Y: rect.Y + 1 + rowOffset, W: 1, H: 1},
+					Action: HitSelectBuild,
+					StrVal: pt.Key,
+				})
+			}
 		}
 		row3 = etaBar + strings.Repeat(" ", gap3) + sparkStr
 	}
 
-	// Row 4: so far + basis + earlier builds
+	// so far + basis + earlier builds
 	soFarStr := ""
 	if e.Active {
 		soFarStr = FormatDuration(e.Elapsed) + " so far"
@@ -594,12 +641,12 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 		row4 = basisStr + strings.Repeat(" ", gap4) + earlierLbl
 	}
 
-	lines := []string{row1, row2, row3, row4}
+	lines := []string{row3, row4}
 
-	// Row 5: previous main comparison
-	if c.Previous.Present {
+	// previous main comparison
+	if showPrev && c.Previous.Present {
 		prev := c.Previous
-		yPrev := rect.Y + 1 + len(lines)
+		yPrev := rect.Y + 1 + rowOffset + len(lines)
 		verb := "took "
 		switch prev.State {
 		case "success":
@@ -649,14 +696,16 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 
 		btns := ""
 		var backBtn, goBtn string
-		if came := c.CameFromTitle(); came != "" {
-			backBtn = RenderKeycap("B", "back to "+TruncateText(came, 18), false)
-		}
-		goBtn = RenderKeycap("b", "go to it", false)
-		if backBtn != "" {
-			btns = backBtn + " " + goBtn
-		} else {
-			btns = goBtn
+		if c.View == app.ViewBuilds {
+			if came := c.CameFromTitle(); came != "" {
+				backBtn = RenderKeycap("B", "back to "+TruncateText(came, 18), false)
+			}
+			goBtn = RenderKeycap("b", "go to it", false)
+			if backBtn != "" {
+				btns = backBtn + " " + goBtn
+			} else {
+				btns = goBtn
+			}
 		}
 
 		leftFixed := prevPrefix + prevTitle + prevMeta
@@ -665,19 +714,20 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 		gap5 := max(1, innerW-lipgloss.Width(rowLeft)-lipgloss.Width(btns))
 		row5 := rowLeft + strings.Repeat(" ", gap5) + btns
 
-		goX := rect.X + 1 + lipgloss.Width(rowLeft) + gap5
-		if backBtn != "" {
-			bw := lipgloss.Width(backBtn)
-			*hits = append(*hits, Hitbox{Rect: Rect{X: goX, Y: yPrev, W: bw, H: 1}, Action: HitCameFrom})
-			*hits = append(*hits, Hitbox{Rect: Rect{X: goX + bw + 1, Y: yPrev, W: lipgloss.Width(goBtn), H: 1}, Action: HitPrevious})
-		} else {
-			*hits = append(*hits, Hitbox{Rect: Rect{X: goX, Y: yPrev, W: lipgloss.Width(goBtn), H: 1}, Action: HitPrevious})
+		if c.View == app.ViewBuilds {
+			goX := rect.X + 1 + lipgloss.Width(rowLeft) + gap5
+			if backBtn != "" {
+				bw := lipgloss.Width(backBtn)
+				*hits = append(*hits, Hitbox{Rect: Rect{X: goX, Y: yPrev, W: bw, H: 1}, Action: HitCameFrom})
+				*hits = append(*hits, Hitbox{Rect: Rect{X: goX + bw + 1, Y: yPrev, W: lipgloss.Width(goBtn), H: 1}, Action: HitPrevious})
+			} else {
+				*hits = append(*hits, Hitbox{Rect: Rect{X: goX, Y: yPrev, W: lipgloss.Width(goBtn), H: 1}, Action: HitPrevious})
+			}
+			*hits = append(*hits, Hitbox{Rect: Rect{X: rect.X + 1, Y: yPrev, W: max(1, goX-rect.X-1), H: 1}, Action: HitPrevious})
 		}
-		*hits = append(*hits, Hitbox{Rect: Rect{X: rect.X + 1, Y: yPrev, W: max(1, goX-rect.X-1), H: 1}, Action: HitPrevious})
 		lines = append(lines, row5)
 	}
-
-	return RenderPanel("build", note, corner, cornerColor, rect.W, rect.H, false, nil, strings.Join(lines, "\n"))
+	return lines
 }
 
 func (m *Model) renderJobsPanel(rect Rect, hits *[]Hitbox) string {
