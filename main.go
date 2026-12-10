@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"runtime/debug"
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
@@ -14,6 +15,19 @@ import (
 	"github.com/x3x5g63/gh-ship/internal/tui"
 )
 
+// version can be overridden at build time via -ldflags="-X main.version=v1.0.0".
+var version = "dev"
+
+func resolveVersion() string {
+	if version != "" && version != "dev" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "dev"
+}
+
 func main() {
 	var (
 		demo        bool
@@ -22,6 +36,7 @@ func main() {
 		runs        bool
 		buildsAlias bool
 		noNotify    bool
+		showVersion bool
 	)
 	flag.BoolVar(&demo, "demo", false, "run with simulated offline acme/storefront PRs and builds")
 	flag.StringVar(&sha, "sha", "", "open on the run of a specific commit SHA (defaults to runs view)")
@@ -29,11 +44,17 @@ func main() {
 	flag.BoolVar(&runs, "runs", false, "start in commit runs view instead of prs view")
 	flag.BoolVar(&buildsAlias, "builds", false, "alias for --runs")
 	flag.BoolVar(&noNotify, "no-notify", false, "disable desktop notifications when builds finish")
+	flag.BoolVar(&showVersion, "version", false, "print gh-ship version and exit")
 	flag.Usage = func() {
-		fmt.Fprintf(os.Stderr, "Usage: gh-ship [owner/repo] [--pr <num>] [--sha <sha>] [--runs] [--demo] [--no-notify]\n")
+		fmt.Fprintf(os.Stderr, "Usage: gh-ship [owner/repo] [--pr <num>] [--sha <sha>] [--runs] [--demo] [--no-notify] [--version]\n")
 		flag.PrintDefaults()
 	}
 	flag.Parse()
+
+	if showVersion {
+		fmt.Printf("gh-ship %s\n", resolveVersion())
+		return
+	}
 
 	var repo string
 	for _, arg := range flag.Args() {

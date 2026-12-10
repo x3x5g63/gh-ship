@@ -105,6 +105,7 @@ gh-ship owner/repo --runs              # 启动时直接进入 Commit 级 runs �
 gh-ship owner/repo --sha 4f1c2ab       # 定位到指定 Commit 的运行记录（自动进入 runs 视图，较老的提交需传完整 40 位 SHA）
 gh-ship --demo                         # 离线演示模式（模拟 acme/storefront PR 生命周期、冲突解决、Diff 评论、重跑与 Post-Merge 部署）
 gh-ship --no-notify                    # 关闭构建完成桌面通知
+gh-ship --version                      # 打印版本号并退出
 ```
 
 ## 快捷键

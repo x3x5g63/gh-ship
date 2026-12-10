@@ -109,6 +109,7 @@ gh-ship owner/repo --runs              # Start in commit-level runs view (--buil
 gh-ship owner/repo --sha 4f1c2ab       # Focus a specific commit run (switches to runs view)
 gh-ship --demo                         # Offline demo (simulates PR lifecycle, conflicts, diff comments, reruns, post-merge)
 gh-ship --no-notify                    # Disable desktop notifications on completion
+gh-ship --version                      # Print version and exit
 ```
 
 ## Keybindings
