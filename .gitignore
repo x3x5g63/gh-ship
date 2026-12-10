@@ -11,6 +11,7 @@
 *.test
 *.out
 coverage.txt
+!testdata/*.log
 
 # OS / IDE
 .DS_Store
