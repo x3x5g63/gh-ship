@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -33,6 +35,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -70,6 +74,83 @@ jobs:
           done
           (cd dist && sha256sum *.tar.gz *.zip > checksums.txt)
 
+      - name: Generate release notes for direct commits
+        id: notes
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+
+          tag = os.environ["TAG"]
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True).strip()
+
+          prev = ""
+          try:
+              prev = subprocess.check_output(
+                  ["git", "describe", "--tags", "--abbrev=0", "--match", "v*", f"{tag}^"],
+                  text=True,
+                  stderr=subprocess.DEVNULL,
+              ).strip()
+          except subprocess.CalledProcessError:
+              prev = ""
+
+          rev_range = f"{prev}..{tag}" if prev else tag
+          raw = git("log", rev_range, "--no-merges", "--format=%h\t%s")
+          pr_suffix = re.compile(r"\s\(#\d+\)$")
+          conv = re.compile(r"^(?P<kind>[a-zA-Z]+)(?:\((?P<scope>[^)]+)\))?!?:\s*(?P<msg>.+)$")
+
+          buckets = [
+              ("Features", {"feat"}),
+              ("Bug Fixes", {"fix"}),
+              ("Improvements", {"perf", "refactor"}),
+              ("CI, Docs & Maintenance", {"ci", "docs", "test", "chore", "build"}),
+              ("Other Changes", set()),
+          ]
+          grouped = {title: [] for title, _ in buckets}
+
+          for line in raw.splitlines():
+              if not line.strip():
+                  continue
+              sha, subj = line.split("\t", 1)
+              if pr_suffix.search(subj):
+                  continue
+              m = conv.match(subj)
+              target = "Other Changes"
+              text = f"{subj} (`{sha}`)"
+              if m:
+                  kind = m.group("kind").lower()
+                  scope = m.group("scope")
+                  msg = m.group("msg")
+                  prefix = f"**{scope}**: " if scope else ""
+                  text = f"{prefix}{msg} (`{sha}`)"
+                  for title, kinds in buckets:
+                      if kind in kinds:
+                          target = title
+                          break
+              grouped[target].append(f"- {text}")
+
+          sections = []
+          for title, _ in buckets:
+              items = grouped[title]
+              if items:
+                  sections.append(f"#### {title}\n" + "\n".join(items))
+
+          out_path = ""
+          if sections:
+              header = "### Direct Commits (`main`)"
+              if prev:
+                  header += f" since `{prev}`"
+              content = header + "\n\n" + "\n\n".join(sections) + "\n"
+              out_path = "dist/release-notes.md"
+              with open(out_path, "w", encoding="utf-8") as fh:
+                  fh.write(content)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as gh_out:
+              gh_out.write(f"path={out_path}\n")
+          PY
+
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -78,4 +159,5 @@ jobs:
             dist/*.tar.gz
             dist/*.zip
             dist/checksums.txt
+          body_path: ${{ steps.notes.outputs.path }}
           generate_release_notes: true
