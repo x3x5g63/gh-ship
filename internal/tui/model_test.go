@@ -339,3 +339,66 @@ func TestRerunModalInPRsAndRunsViews(t *testing.T) {
 		t.Fatalf("expected run build running after 'y' confirmation, got %q", b.State)
 	}
 }
+
+func TestSelfAuthoredPRDefaultsReviewToCommentAndGuardsEmpty(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	m := NewModel(ctrl)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	drainModelCmds(t, m, m.Init())
+
+	// PR #15 is authored by mira == CurrentUser; [A] should default to [3] Comment and show self-PR note.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
+	view := m.View()
+	if m.reviewEventIdx != 2 || !strings.Contains(view, "self-authored PR") {
+		t.Fatalf("expected self-PR review to default to Comment (idx=2):\n%s", view)
+	}
+
+	// Empty Comment review without inline drafts is guarded with a toast instead of firing 422.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	if cmd != nil || !m.reviewModalOpen || !strings.Contains(m.toastMsg, "needs summary") {
+		t.Fatalf("expected empty Comment review guard, got cmd=%v open=%v toast=%q", cmd, m.reviewModalOpen, m.toastMsg)
+	}
+}
+
+func TestDiffResolveAndUnresolveThread(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	m := NewModel(ctrl)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	drainModelCmds(t, m, m.Init())
+
+	// Select PR #13 (has pre-seeded inline comment L14-16 on order_total.rb) and open Diff view.
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	drainModelCmds(t, m, cmd)
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	drainModelCmds(t, m, cmd)
+
+	// Move cursor into diff panel and down to line 14..16 where the thread sits.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	for range 5 {
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	}
+	before := m.View()
+	if !strings.Contains(before, "💬") || !strings.Contains(before, "resolve") {
+		t.Fatalf("expected unresolved 💬 comment and [x] resolve button:\n%s", before)
+	}
+
+	// Press 'x' to resolve the review thread.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	drainModelCmds(t, m, cmd)
+	afterResolve := m.View()
+	if !strings.Contains(afterResolve, "✓ [resolved]") || !strings.Contains(afterResolve, "unresolve") {
+		t.Fatalf("expected ✓ [resolved] and [x] unresolve after pressing x:\n%s", afterResolve)
+	}
+
+	// Press 'x' again to reopen the review thread.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'x'}})
+	drainModelCmds(t, m, cmd)
+	afterReopen := m.View()
+	if !strings.Contains(afterReopen, "💬") {
+		t.Fatalf("expected 💬 comment restored after second x:\n%s", afterReopen)
+	}
+}

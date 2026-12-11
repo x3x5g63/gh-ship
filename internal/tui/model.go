@@ -296,6 +296,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.toggleDiffRange()
 			return m, nil
 		}
+	case "x":
+		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+			return m, m.toggleResolveThreadAtCursor()
+		}
 	case "A":
 		if m.ctrl.View == app.ViewPRs {
 			m.openReviewModal()
@@ -692,6 +696,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case HitOpenRerunModal:
 			m.openRerunModal()
 			return m, nil
+		case HitToggleResolveThread:
+			return m, m.toggleResolveThreadAtCursor()
 		case HitSelectPRStage:
 			cmd := m.ctrl.SelectPRStage(hb.StrVal)
 			m.syncLogReset()
@@ -991,6 +997,24 @@ func (m *Model) openInlineCommentModal() {
 	m.inlineTarget = target
 }
 
+func (m *Model) toggleResolveThreadAtCursor() tea.Cmd {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return nil
+	}
+	if p.PR.State != "open" || p.PR.Merged {
+		m.showToast("cannot resolve comments on a closed or merged PR")
+		return nil
+	}
+	files, _ := m.ctrl.PRFiles(p.PR.Number)
+	th, ok := m.currentDiffThread(p, files)
+	if !ok {
+		m.showToast("move cursor to a line with a review comment (💬)")
+		return nil
+	}
+	return m.ctrl.ToggleResolveReviewThread(p.PR.Number, th.ThreadID, !th.Resolved)
+}
+
 func (m *Model) scrollDiffBy(delta int) {
 	m.focusPanel = "log"
 	maxScroll := max(0, m.lastDiffRows-m.lastDiffViewH)
@@ -1022,7 +1046,11 @@ func (m *Model) openReviewModal() {
 		return
 	}
 	m.reviewModalOpen = true
-	m.reviewEventIdx = 0
+	if m.ctrl.CurrentUser != "" && strings.EqualFold(p.PR.Author, m.ctrl.CurrentUser) {
+		m.reviewEventIdx = 2 // GitHub forbids Approve/Request Changes on own PR.
+	} else {
+		m.reviewEventIdx = 0
+	}
 	m.reviewComment = ""
 }
 
@@ -1077,6 +1105,10 @@ func (m *Model) handleReviewModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		ev := events[clampInt(m.reviewEventIdx, 0, len(events)-1)]
 		comment := m.reviewComment
 		drafts := append([]github.PRComment(nil), m.draftComments[p.PR.Number]...)
+		if ev == github.ReviewComment && strings.TrimSpace(comment) == "" && len(drafts) == 0 {
+			m.showToast("comment review needs summary text or an inline draft")
+			return m, nil
+		}
 		delete(m.draftComments, p.PR.Number)
 		m.reviewModalOpen = false
 		return m, m.ctrl.SubmitReview(p.PR.Number, ev, comment, drafts)
@@ -1512,7 +1544,8 @@ func (m *Model) View() string {
 	if m.reviewModalOpen {
 		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
 			m.hits = m.hits[:0]
-			view, mr := RenderReviewModal(bg, p, m.reviewEventIdx, m.reviewComment, len(m.draftComments[p.PR.Number]), m.ctrl.PRMutating, w, h)
+			selfPR := m.ctrl.CurrentUser != "" && strings.EqualFold(p.PR.Author, m.ctrl.CurrentUser)
+			view, mr := RenderReviewModal(bg, p, m.reviewEventIdx, m.reviewComment, len(m.draftComments[p.PR.Number]), selfPR, m.ctrl.PRMutating, w, h)
 			m.modalRect = mr
 			return view
 		}

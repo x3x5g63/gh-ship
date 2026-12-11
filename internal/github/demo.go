@@ -105,6 +105,7 @@ func NewDemoClient(started time.Time) *DemoClient {
 		13: {
 			{
 				ID:        5001,
+				ThreadID:  "PRRT_demo_5001",
 				Path:      "app/models/order_total.rb",
 				Side:      "RIGHT",
 				Line:      16,
@@ -184,6 +185,7 @@ func (d *DemoClient) Post(ctx context.Context, path string, payload any) (Respon
 					}
 					d.comments[num] = append(d.comments[num], PRComment{
 						ID:        d.nextComment,
+						ThreadID:  fmt.Sprintf("PRRT_demo_%d", d.nextComment),
 						Path:      c.Path,
 						Side:      side,
 						Line:      c.Line,
@@ -223,6 +225,7 @@ func (d *DemoClient) Post(ctx context.Context, path string, payload any) (Respon
 		}
 		d.comments[num] = append(d.comments[num], PRComment{
 			ID:        d.nextComment,
+			ThreadID:  fmt.Sprintf("PRRT_demo_%d", d.nextComment),
 			Path:      req.Path,
 			Side:      side,
 			Line:      req.Line,
@@ -302,10 +305,97 @@ func (d *DemoClient) MarkPRMergeable(num int) {
 	}
 }
 
-// GraphQL simulates GitHub GraphQL PR list queries in demo mode.
-func (d *DemoClient) GraphQL(ctx context.Context, _ string, _ map[string]any) (Response, error) {
+// GraphQL simulates GitHub GraphQL PR queries and review thread mutations in demo mode.
+func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]any) (Response, error) {
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
+	}
+	if strings.Contains(query, "unresolveReviewThread") || strings.Contains(query, "resolveReviewThread") {
+		resolve := !strings.Contains(query, "unresolveReviewThread")
+		threadID, _ := vars["threadId"].(string)
+		d.mu.Lock()
+		found := false
+		for num := range d.comments {
+			for i := range d.comments[num] {
+				if d.comments[num][i].ThreadID == threadID {
+					d.comments[num][i].Resolved = resolve
+					found = true
+				}
+			}
+		}
+		d.mu.Unlock()
+		if !found {
+			return Response{StatusCode: http.StatusNotFound}, fmt.Errorf("review thread %q not found", threadID)
+		}
+		key := "resolveReviewThread"
+		if !resolve {
+			key = "unresolveReviewThread"
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				key: map[string]any{
+					"thread": map[string]any{
+						"id":         threadID,
+						"isResolved": resolve,
+					},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "reviewThreads") {
+		var prNum int
+		switch v := vars["number"].(type) {
+		case int:
+			prNum = v
+		case int64:
+			prNum = int(v)
+		case float64:
+			prNum = int(v)
+		}
+		d.mu.Lock()
+		list := append([]PRComment(nil), d.comments[prNum]...)
+		d.mu.Unlock()
+		threadNodes := make([]map[string]any, 0, len(list))
+		for _, c := range list {
+			thID := c.ThreadID
+			if thID == "" {
+				thID = fmt.Sprintf("PRRT_demo_%d", c.ID)
+			}
+			threadNodes = append(threadNodes, map[string]any{
+				"id":                thID,
+				"isResolved":        c.Resolved,
+				"path":              c.Path,
+				"line":              c.Line,
+				"originalLine":      c.Line,
+				"diffSide":          c.Side,
+				"startLine":         c.StartLine,
+				"originalStartLine": c.StartLine,
+				"startDiffSide":     c.StartSide,
+				"comments": map[string]any{
+					"nodes": []map[string]any{
+						{
+							"databaseId": c.ID,
+							"body":       c.Body,
+							"createdAt":  c.CreatedAt,
+							"author":     map[string]any{"login": c.Author},
+						},
+					},
+				},
+			})
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"pullRequest": map[string]any{
+						"reviewThreads": map[string]any{
+							"nodes": threadNodes,
+						},
+					},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
 	}
 	d.mu.Lock()
 	prs := append([]demoPRState(nil), d.prs...)

@@ -21,12 +21,9 @@ rollups, duration forecasts, and multi-framework failure extraction**.
     `pull_request(closed)` cleanup workflows).
   - Automatically hands off to the **Post-Merge** stage when a tracked open PR transitions to `merged` (with a 20s dispatch grace window and desktop completion
     notifications); press `[t]` or click the stage pills to switch anytime, or `[v]` to switch to `runs`.
-- **PR Diff Review & Single/Multi-Line Inline Comments (`[d]` / `[i]` / `[V]`)**:
-  - Press `[d]` to enter the PR overview & diff view (overview + changed files tree on the left, line-numbered unified diff + existing review comments `💬` on
-    the right).
-  - Navigate files with `j`/`k`/`↑`/`↓` when `files` is focused; press `→`/`l`/`Enter` (or click) to enter the `diff` panel, move line-by-line, anchor a
-    multi-line selection with `V`, and press `i` to open the inline comment modal — toggle with `Tab` between **immediate posting
-    (`POST .../pulls/{n}/comments`)** and **staging into review drafts (`✎ [draft L...]`, `review(N)`)**.
+- **PR Diff Review & Single/Multi-Line Inline Comments (`[d]` / `[i]` / `[V]` / `[x]`)**:
+  - Press `[d]` to enter the PR overview & diff view (overview + changed files tree on the left, line-numbered unified diff + existing review comments `💬` / `✓ [resolved]` on the right).
+  - Navigate files with `j`/`k`/`↑`/`↓` when `files` is focused; press `→`/`l`/`Enter` (or click) to enter the `diff` panel, move line-by-line, anchor a multi-line selection with `V`, press `i` to open the inline comment modal (`Tab` toggles **immediate posting** vs **review draft**), and press `x` on any commented line to toggle GraphQL **Resolve / Unresolve**.
 - **Reviews, Safe Merges & Workflow Reruns (`[A]` / `[M]` / `[R]`)**:
   - `[A]` submits a PR review (Approve / Request Changes / Comment) bundling any staged inline drafts.
   - `[M]` dynamically reads repository merge policies (`squash` / `merge` / `rebase`), shows check/conflict readiness, and enforces confirmation.
@@ -123,6 +120,7 @@ All `[key]` badges and list rows support mouse clicks and scroll wheels alongsid
 | `t`                                        | Switch between `PR Checks` and `Post-Merge` stages                                                        |
 | `d`                                        | Toggle PR overview & changed files diff view                                                              |
 | `i` / `V`                                  | In Diff mode, add inline comment on cursor line (or `V` multi-line range), post now or save as draft      |
+| `x`                                        | In Diff mode, resolve / unresolve the GraphQL review thread on the cursor line                            |
 | `A`                                        | Open PR review modal (Approve / Request Changes / Comment, attaching draft inline comments)               |
 | `R`                                        | Open workflow rerun confirmation modal (`Rerun failed jobs` / `Rerun all jobs`, `prs` & `runs`)           |
 | `X`                                        | Open isolated worktree conflict resolver (Merge/Rebase, `1`/`o` `2`/`t` `3`/`b`, `e` `$EDITOR`, `P` push) |

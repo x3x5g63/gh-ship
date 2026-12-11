@@ -320,6 +320,37 @@ func TestHTTPClientPostPutAndGraphQL(t *testing.T) {
 	}
 }
 
+func TestExtractGitHubErrorDetails(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+		want string
+	}{
+		{
+			name: "string errors array",
+			body: `{"message":"Unprocessable Entity","errors":["Review Can not approve your own pull request"]}`,
+			want: "Unprocessable Entity (Review Can not approve your own pull request)",
+		},
+		{
+			name: "object errors array",
+			body: `{"message":"Validation Failed","errors":[{"resource":"PullRequestReviewComment","field":"line","code":"invalid"}]}`,
+			want: "Validation Failed (line invalid)",
+		},
+		{
+			name: "message only",
+			body: `{"message":"Not Found"}`,
+			want: "Not Found",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := extractGitHubError([]byte(tc.body)); got != tc.want {
+				t.Fatalf("extractGitHubError = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestAssemblePRPipelinesSplitsClosedRunsAndGraceWindow(t *testing.T) {
 	now := time.Date(2026, 11, 25, 10, 0, 10, 0, time.UTC)
 	mergedAt := time.Date(2026, 11, 25, 10, 0, 0, 0, time.UTC).Format(time.RFC3339)
@@ -488,5 +519,49 @@ func TestDemoClientRerunFailedJobsAndAll(t *testing.T) {
 	// Run 9010 is failed commit #5; test rerun all jobs.
 	if _, err := demo.Post(t.Context(), "repos/acme/storefront/actions/runs/9010/rerun", map[string]any{}); err != nil {
 		t.Fatalf("Post rerun error: %v", err)
+	}
+}
+
+func TestParseAndResolveReviewThreads(t *testing.T) {
+	demo := NewDemoClient(time.Now())
+
+	gqlResp, err := demo.GraphQL(t.Context(), PRReviewThreadsGraphQLQuery, map[string]any{"owner": "acme", "name": "storefront", "number": 13})
+	if err != nil {
+		t.Fatalf("GraphQL reviewThreads error: %v", err)
+	}
+	threads, err := ParsePRReviewThreads(gqlResp.Body)
+	if err != nil || len(threads) != 1 || threads[0].ThreadID != "PRRT_demo_5001" || threads[0].Resolved {
+		t.Fatalf("unexpected parsed threads: %+v err=%v", threads, err)
+	}
+
+	restResp, err := demo.Get(t.Context(), "repos/acme/storefront/pulls/13/comments", "")
+	if err != nil {
+		t.Fatalf("Get comments error: %v", err)
+	}
+	restCms, err := ParsePRComments(restResp.Body)
+	if err != nil {
+		t.Fatalf("ParsePRComments error: %v", err)
+	}
+	merged := MergeCommentThreads(restCms, threads)
+	if len(merged) != 1 || merged[0].ThreadID != "PRRT_demo_5001" {
+		t.Fatalf("MergeCommentThreads unexpected: %+v", merged)
+	}
+
+	if _, err := demo.GraphQL(t.Context(), ResolveReviewThreadMutation, map[string]any{"threadId": "PRRT_demo_5001"}); err != nil {
+		t.Fatalf("resolveReviewThread error: %v", err)
+	}
+	afterResolveResp, _ := demo.GraphQL(t.Context(), PRReviewThreadsGraphQLQuery, map[string]any{"owner": "acme", "name": "storefront", "number": 13})
+	afterResolve, _ := ParsePRReviewThreads(afterResolveResp.Body)
+	if len(afterResolve) != 1 || !afterResolve[0].Resolved {
+		t.Fatalf("expected thread resolved=true, got %+v", afterResolve)
+	}
+
+	if _, err := demo.GraphQL(t.Context(), UnresolveReviewThreadMutation, map[string]any{"threadId": "PRRT_demo_5001"}); err != nil {
+		t.Fatalf("unresolveReviewThread error: %v", err)
+	}
+	afterReopenResp, _ := demo.GraphQL(t.Context(), PRReviewThreadsGraphQLQuery, map[string]any{"owner": "acme", "name": "storefront", "number": 13})
+	afterReopen, _ := ParsePRReviewThreads(afterReopenResp.Body)
+	if len(afterReopen) != 1 || afterReopen[0].Resolved {
+		t.Fatalf("expected thread resolved=false after unresolve, got %+v", afterReopen)
 	}
 }

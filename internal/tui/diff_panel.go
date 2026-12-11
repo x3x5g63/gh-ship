@@ -144,6 +144,50 @@ func (m *Model) diffSelectionTarget(p github.PRPipeline, files []github.PRFile) 
 	}, true
 }
 
+// currentDiffThread returns the GraphQL review thread comment covering the active diff cursor line, if any.
+func (m *Model) currentDiffThread(p github.PRPipeline, files []github.PRFile) (github.PRComment, bool) {
+	if m.diffFileIdx < 0 || m.diffFileIdx >= len(files) {
+		return github.PRComment{}, false
+	}
+	f := files[m.diffFileIdx]
+	patchLines := github.ParsePatchLines(f.Patch)
+	if len(patchLines) == 0 {
+		return github.PRComment{}, false
+	}
+	curIdx := clampInt(m.diffCursorIdx, 0, len(patchLines)-1)
+	side, lineNum, ok := patchLines[curIdx].CommentTarget()
+	if !ok {
+		return github.PRComment{}, false
+	}
+
+	var resolvedMatch github.PRComment
+	hasResolved := false
+	for _, cm := range m.ctrl.PRComments(p.PR.Number) {
+		if cm.Path != f.Filename || cm.ThreadID == "" {
+			continue
+		}
+		cmSide := cm.Side
+		if cmSide == "" {
+			cmSide = "RIGHT"
+		}
+		if cmSide != side {
+			continue
+		}
+		matches := cm.Line == lineNum || (cm.StartLine > 0 && lineNum >= cm.StartLine && lineNum <= cm.Line)
+		if !matches {
+			continue
+		}
+		if !cm.Resolved {
+			return cm, true
+		}
+		if !hasResolved {
+			resolvedMatch = cm
+			hasResolved = true
+		}
+	}
+	return resolvedMatch, hasResolved
+}
+
 // renderDiffBodyPanel renders either the PR Description (when diffFileIdx == -1) or the colorized unified diff.
 func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []github.PRFile, hits *[]Hitbox) string {
 	innerW := max(10, rect.W-2)
@@ -175,6 +219,16 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 				action HitAction
 			}{RenderToggle("V", "range", m.diffAnchorIdx >= 0, true), HitToggleDiffRange},
 		)
+	}
+	if th, ok := m.currentDiffThread(p, files); ok && p.PR.State == "open" && !p.PR.Merged {
+		resLbl := "resolve"
+		if th.Resolved {
+			resLbl = "unresolve"
+		}
+		actionItems = append(actionItems, struct {
+			text   string
+			action HitAction
+		}{RenderToggle("x", resLbl, th.Resolved, true), HitToggleResolveThread})
 	}
 
 	if p.PR.State == "open" && !p.PR.Merged {
@@ -433,6 +487,9 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 				if cm.Draft {
 					prefix = fmt.Sprintf("✎ [draft %s]: ", lineTag)
 					cStyle = StyleAccent
+				} else if cm.Resolved {
+					prefix = fmt.Sprintf("✓ [resolved] @%s (%s): ", cm.Author, lineTag)
+					cStyle = StyleDim
 				} else {
 					prefix = fmt.Sprintf("💬 @%s (%s): ", cm.Author, lineTag)
 				}

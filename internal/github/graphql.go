@@ -170,3 +170,126 @@ func ParsePRFiles(raw []byte) ([]PRFile, error) {
 	}
 	return files, nil
 }
+
+// PRReviewThreadsGraphQLQuery fetches review threads and resolution state for one pull request.
+const PRReviewThreadsGraphQLQuery = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      reviewThreads(first: 100) {
+        nodes {
+          id
+          isResolved
+          path
+          line
+          originalLine
+          diffSide
+          startLine
+          originalStartLine
+          startDiffSide
+          comments(first: 20) {
+            nodes {
+              databaseId
+              body
+              createdAt
+              author { login }
+            }
+          }
+        }
+      }
+    }
+  }
+}`
+
+// ResolveReviewThreadMutation marks a PR review thread as resolved.
+const ResolveReviewThreadMutation = `mutation($threadId: ID!) {
+  resolveReviewThread(input: {threadId: $threadId}) {
+    thread { id isResolved }
+  }
+}`
+
+// UnresolveReviewThreadMutation reopens a resolved PR review thread.
+const UnresolveReviewThreadMutation = `mutation($threadId: ID!) {
+  unresolveReviewThread(input: {threadId: $threadId}) {
+    thread { id isResolved }
+  }
+}`
+
+// ParsePRReviewThreads decodes GraphQL reviewThreads into PRComment entries carrying ThreadID and Resolved.
+func ParsePRReviewThreads(raw []byte) ([]PRComment, error) {
+	var payload struct {
+		Data struct {
+			Repository *struct {
+				PullRequest *struct {
+					ReviewThreads struct {
+						Nodes []struct {
+							ID                string `json:"id"`
+							IsResolved        bool   `json:"isResolved"`
+							Path              string `json:"path"`
+							Line              int    `json:"line"`
+							OriginalLine      int    `json:"originalLine"`
+							DiffSide          string `json:"diffSide"`
+							StartLine         int    `json:"startLine"`
+							OriginalStartLine int    `json:"originalStartLine"`
+							StartDiffSide     string `json:"startDiffSide"`
+							Comments          struct {
+								Nodes []struct {
+									DatabaseID int64  `json:"databaseId"`
+									Body       string `json:"body"`
+									CreatedAt  string `json:"createdAt"`
+									Author     *struct {
+										Login string `json:"login"`
+									} `json:"author"`
+								} `json:"nodes"`
+							} `json:"comments"`
+						} `json:"nodes"`
+					} `json:"reviewThreads"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("GitHub GraphQL reviewThreads response isn't JSON: %w", err)
+	}
+	if payload.Data.Repository == nil || payload.Data.Repository.PullRequest == nil {
+		return nil, nil
+	}
+	var out []PRComment
+	for _, th := range payload.Data.Repository.PullRequest.ReviewThreads.Nodes {
+		line := th.Line
+		if line == 0 {
+			line = th.OriginalLine
+		}
+		side := th.DiffSide
+		if side == "" {
+			side = "RIGHT"
+		}
+		startLine := th.StartLine
+		if startLine == 0 {
+			startLine = th.OriginalStartLine
+		}
+		startSide := th.StartDiffSide
+		if startLine > 0 && startSide == "" {
+			startSide = side
+		}
+		for _, c := range th.Comments.Nodes {
+			author := ""
+			if c.Author != nil {
+				author = c.Author.Login
+			}
+			out = append(out, PRComment{
+				ID:        c.DatabaseID,
+				ThreadID:  th.ID,
+				Resolved:  th.IsResolved,
+				Path:      th.Path,
+				Side:      side,
+				Line:      line,
+				StartSide: startSide,
+				StartLine: startLine,
+				Author:    author,
+				Body:      c.Body,
+				CreatedAt: c.CreatedAt,
+			})
+		}
+	}
+	return out, nil
+}

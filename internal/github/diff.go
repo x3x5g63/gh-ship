@@ -76,6 +76,8 @@ func ParsePatchLines(patch string) []PatchLine {
 // PRComment represents an existing or drafted inline diff comment on a pull request.
 type PRComment struct {
 	ID        int64
+	ThreadID  string
+	Resolved  bool
 	Path      string
 	Side      string // "RIGHT" or "LEFT"
 	Line      int
@@ -85,6 +87,45 @@ type PRComment struct {
 	Body      string
 	CreatedAt string
 	Draft     bool
+}
+
+// MergeCommentThreads enriches REST PR comments with GraphQL review thread IDs and resolution state.
+func MergeCommentThreads(rest []PRComment, threads []PRComment) []PRComment {
+	if len(threads) == 0 {
+		return rest
+	}
+	byID := make(map[int64]PRComment, len(threads))
+	for _, tc := range threads {
+		if tc.ID > 0 {
+			byID[tc.ID] = tc
+		}
+	}
+	if len(rest) == 0 {
+		return threads
+	}
+	out := make([]PRComment, 0, len(rest))
+	seen := make(map[int64]bool, len(rest))
+	for _, rc := range rest {
+		if tc, ok := byID[rc.ID]; ok {
+			rc.ThreadID = tc.ThreadID
+			rc.Resolved = tc.Resolved
+			if rc.Line == 0 && tc.Line > 0 {
+				rc.Line = tc.Line
+			}
+			if rc.StartLine == 0 && tc.StartLine > 0 {
+				rc.StartLine = tc.StartLine
+				rc.StartSide = tc.StartSide
+			}
+		}
+		seen[rc.ID] = true
+		out = append(out, rc)
+	}
+	for _, tc := range threads {
+		if tc.ID > 0 && !seen[tc.ID] {
+			out = append(out, tc)
+		}
+	}
+	return out
 }
 
 // ParsePRComments decodes inline review comments from GET repos/{owner}/{repo}/pulls/{num}/comments.

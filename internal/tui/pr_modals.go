@@ -10,7 +10,7 @@ import (
 )
 
 // RenderReviewModal renders the centered confirmation modal for submitting a PR review ([A]).
-func RenderReviewModal(bg string, p github.PRPipeline, eventIdx int, comment string, draftCount int, busy bool, termW, termH int) (string, Rect) {
+func RenderReviewModal(bg string, p github.PRPipeline, eventIdx int, comment string, draftCount int, selfPR, busy bool, termW, termH int) (string, Rect) {
 	modalW := clampInt(termW-8, 48, 76)
 	modalH := clampInt(termH-6, 14, 17)
 	innerW := modalW - 2
@@ -46,7 +46,11 @@ func RenderReviewModal(bg string, p github.PRPipeline, eventIdx int, comment str
 		choices = append(choices, fmt.Sprintf("[%d] %s %s", i+1, radio, lbl))
 	}
 	lines = append(lines, " "+strings.Join(choices, "   "))
-	lines = append(lines, "")
+	if selfPR {
+		lines = append(lines, " "+StyleInfo.Render("self-authored PR: GitHub only allows [3] Comment"))
+	} else {
+		lines = append(lines, "")
+	}
 
 	prompt := comment + StyleAccentBd.Render("█")
 	if comment == "" {

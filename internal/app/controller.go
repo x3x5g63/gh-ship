@@ -493,6 +493,15 @@ type prCommentsMsg struct {
 	comments []github.PRComment
 }
 
+type prThreadToggledMsg struct {
+	repo     string
+	prNum    int
+	threadID string
+	resolved bool
+	toast    string
+	err      error
+}
+
 type prMutationMsg struct {
 	repo            string
 	prNum           int
@@ -591,6 +600,29 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			c.prComments[m.prNum] = m.comments
 		}
 		return nil, true
+
+	case prThreadToggledMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.PRMutating = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.Error = m.err.Error()
+			c.pendingToast = "action failed: " + m.err.Error()
+			return nil, true
+		}
+		c.Error = ""
+		c.pendingToast = m.toast
+		if list, ok := c.prComments[m.prNum]; ok {
+			for i := range list {
+				if list[i].ThreadID == m.threadID {
+					list[i].Resolved = m.resolved
+				}
+			}
+			c.prComments[m.prNum] = list
+		}
+		return c.fetchPRComments(m.prNum), true
 
 	case prMutationMsg:
 		c.inFlight = max(0, c.inFlight-1)
@@ -902,7 +934,7 @@ func (c *Controller) Refresh() tea.Cmd {
 	if cmd := c.fetchPullRequests(); cmd != nil {
 		cmds = append(cmds, cmd)
 	}
-	if c.PRMineOnly && !c.userFetched {
+	if c.View == ViewPRs && !c.userFetched {
 		if cmd := c.fetchCurrentUser(); cmd != nil {
 			cmds = append(cmds, cmd)
 		}

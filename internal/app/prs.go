@@ -418,19 +418,62 @@ func (c *Controller) fetchPRComments(prNum int) tea.Cmd {
 	}
 	repo := c.Repo
 	path := fmt.Sprintf("repos/%s/pulls/%d/comments?per_page=100", repo, prNum)
+	owner, name, _ := strings.Cut(repo, "/")
 	c.inFlight++
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
-		resp, err := c.client.Get(ctx, path, "")
-		if err != nil {
-			return prCommentsMsg{repo: repo, prNum: prNum}
+
+		var restComments []github.PRComment
+		if resp, err := c.client.Get(ctx, path, ""); err == nil {
+			if parsed, parseErr := github.ParsePRComments(resp.Body); parseErr == nil {
+				restComments = parsed
+			}
 		}
-		comments, parseErr := github.ParsePRComments(resp.Body)
-		if parseErr != nil {
-			return prCommentsMsg{repo: repo, prNum: prNum}
+
+		var threadComments []github.PRComment
+		if owner != "" && name != "" {
+			if gqlResp, err := c.client.GraphQL(ctx, github.PRReviewThreadsGraphQLQuery, map[string]any{
+				"owner":  owner,
+				"name":   name,
+				"number": prNum,
+			}); err == nil {
+				if parsed, parseErr := github.ParsePRReviewThreads(gqlResp.Body); parseErr == nil {
+					threadComments = parsed
+				}
+			}
 		}
-		return prCommentsMsg{repo: repo, prNum: prNum, comments: comments}
+		merged := github.MergeCommentThreads(restComments, threadComments)
+		return prCommentsMsg{repo: repo, prNum: prNum, comments: merged}
+	}
+}
+
+// ToggleResolveReviewThread marks a GraphQL PR review thread resolved or unresolved.
+func (c *Controller) ToggleResolveReviewThread(prNum int, threadID string, resolve bool) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || threadID == "" || c.PRMutating {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	query := github.ResolveReviewThreadMutation
+	toast := "resolved comment thread"
+	if !resolve {
+		query = github.UnresolveReviewThreadMutation
+		toast = "reopened comment thread"
+	}
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := c.client.GraphQL(ctx, query, map[string]any{"threadId": threadID})
+		return prThreadToggledMsg{
+			repo:     repo,
+			prNum:    prNum,
+			threadID: threadID,
+			resolved: resolve,
+			toast:    toast,
+			err:      err,
+		}
 	}
 }
 

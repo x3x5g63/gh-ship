@@ -274,4 +274,20 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 	if b, _ := ctrl2.SelectedBuild(); !github.IsActive(b.State) {
 		t.Fatalf("expected run build active after rerun all, got %q", b.State)
 	}
+
+	// Verify fetching and toggling GraphQL review thread resolution on PR #13.
+	drainCmds(t, ctrl2, ctrl2.ToggleView())
+	drainCmds(t, ctrl2, ctrl2.FetchPRFiles(13))
+	cms13 := ctrl2.PRComments(13)
+	if len(cms13) != 1 || cms13[0].ThreadID != "PRRT_demo_5001" || cms13[0].Resolved {
+		t.Fatalf("expected unresolved PRRT_demo_5001 comment on PR #13, got %+v", cms13)
+	}
+	drainCmds(t, ctrl2, ctrl2.ToggleResolveReviewThread(13, "PRRT_demo_5001", true))
+	if cms := ctrl2.PRComments(13); len(cms) != 1 || !cms[0].Resolved {
+		t.Fatalf("expected PRRT_demo_5001 resolved=true, got %+v", cms)
+	}
+	drainCmds(t, ctrl2, ctrl2.ToggleResolveReviewThread(13, "PRRT_demo_5001", false))
+	if cms := ctrl2.PRComments(13); len(cms) != 1 || cms[0].Resolved {
+		t.Fatalf("expected PRRT_demo_5001 resolved=false after reopen, got %+v", cms)
+	}
 }

@@ -233,10 +233,38 @@ func (c *HTTPClient) doJSON(ctx context.Context, method, path, etag string, payl
 
 func extractGitHubError(body []byte) string {
 	var payload struct {
-		Message string `json:"message"`
+		Message string            `json:"message"`
+		Errors  []json.RawMessage `json:"errors"`
 	}
-	if err := json.Unmarshal(body, &payload); err == nil {
-		return payload.Message
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
 	}
-	return ""
+	var details []string
+	for _, raw := range payload.Errors {
+		var str string
+		if json.Unmarshal(raw, &str) == nil && strings.TrimSpace(str) != "" {
+			details = append(details, strings.TrimSpace(str))
+			continue
+		}
+		var obj struct {
+			Field   string `json:"field"`
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		}
+		if json.Unmarshal(raw, &obj) == nil {
+			switch {
+			case obj.Message != "":
+				details = append(details, obj.Message)
+			case obj.Field != "" && obj.Code != "":
+				details = append(details, obj.Field+" "+obj.Code)
+			}
+		}
+	}
+	if len(details) > 0 {
+		if payload.Message != "" {
+			return payload.Message + " (" + strings.Join(details, "; ") + ")"
+		}
+		return strings.Join(details, "; ")
+	}
+	return payload.Message
 }

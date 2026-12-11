@@ -19,11 +19,9 @@
     **Post-Merge**（`merge_commit_sha` 触发的默认分支部署及 `pull_request(closed)` 清理流水线）。
   - 选中的 PR 从 `open` 变为 `merged` 时自动交接到 **Post-Merge** 阶段，提供 20 秒派发等待窗并在完成后发送桌面通知；按 `[t]` 或点击阶段胶囊随时切换阶段，按
     `[v]` 切换至 `runs` 视图。
-- **PR Diff 审查与行级/多行行内评论（`[d]` / `[i]` / `[V]`）**：
-  - 按 `[d]` 进入 PR 详情与变更文件 Diff 视图（左侧为 Overview 与文件变更树，右侧渲染带行号的 Unified Diff 及已有评审评论 `💬`）。
-  - 聚焦 `files` 面板可用 `j`/`k`/`↑`/`↓` 选文件，按 `→`/`l`/`Enter`（或点击右侧）进入 `diff` 面板逐行移动代码光标；按 `V` 框选多行范围，按 `i`
-    打开行内评论弹窗，支持 **`Tab` 切换「立即发送（`POST .../pulls/{n}/comments`）」或「暂存为 Review 草稿」**，并在界面以 `✎ [draft L...]` 与 `review(N)`
-    实时预览。
+- **PR Diff 审查与行级/多行行内评论（`[d]` / `[i]` / `[V]` / `[x]`）**：
+  - 按 `[d]` 进入 PR 详情与变更文件 Diff 视图（左侧为 Overview 与文件变更树，右侧渲染带行号的 Unified Diff 及已有评审评论 `💬` / `✓ [resolved]`）。
+  - 聚焦 `files` 面板可用 `j`/`k`/`↑`/`↓` 选文件，按 `→`/`l`/`Enter`（或点击右侧）进入 `diff` 面板逐行移动代码光标；按 `V` 框选多行范围，按 `i` 打开行内评论弹窗（支持 `Tab` 切换立即发送或暂存 Review 草稿），光标停在已有评论行时按 `x` 可通过 GraphQL 一键 **Resolve / Unresolve**。
 - **PR 审批、安全合并与工作流重跑（`[A]` / `[M]` / `[R]`）**：
   - `[A]` 提交 PR 审批（Approve / Request Changes / Comment），自动附带已暂存的草稿行内评论。
   - `[M]` 动态读取仓库允许的合并策略（`squash` / `merge` / `rebase`），展示检查与冲突就绪度并要求二次确认。
@@ -119,6 +117,7 @@ gh-ship --version                      # 打印版本号并退出
 | `t`                                        | 在 `PR Checks` 与 `Post-Merge` 两阶段间切换                                                                 |
 | `d`                                        | 切换 PR 描述与变更文件 Diff 视图                                                                            |
 | `i` / `V`                                  | Diff 模式下为当前光标行（或 `V` 框选的多行范围）添加行内评论（立即发送或暂存进 Review 草稿）                |
+| `x`                                        | Diff 模式下切换当前光标所在评审评论的 Resolve / Unresolve 状态（GraphQL）                                 |
 | `A`                                        | 打开 PR 审批弹窗（Approve / Request Changes / Comment，附带草稿行内评论）                                   |
 | `R`                                        | 打开工作流重跑确认弹窗（支持 Rerun failed jobs / Rerun all jobs，兼容 `prs` 与 `runs` 视图）                |
 | `X`                                        | 打开隔离 Worktree 交互式解冲突弹窗（Merge/Rebase、`1`/`o` `2`/`t` `3`/`b`、`e` 调 `$EDITOR`、`P` 确认推送） |

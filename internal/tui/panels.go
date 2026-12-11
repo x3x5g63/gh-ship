@@ -64,6 +64,7 @@ const (
 	HitOpenMergeModal
 	HitOpenConflictModal
 	HitOpenRerunModal
+	HitToggleResolveThread
 )
 
 // Hitbox maps a screen rectangle to an action and optional payload.
