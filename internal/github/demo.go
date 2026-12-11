@@ -15,24 +15,25 @@ import (
 const demoWebURL = "https://github.com/acme/storefront"
 
 type demoPRState struct {
-	number         int
-	title          string
-	body           string
-	state          string
-	draft          bool
-	author         string
-	headRef        string
-	headSHA        string
-	baseRef        string
-	merged         bool
-	mergedAt       string
-	mergeSHA       string
-	mergeable      string
-	reviewDecision string
-	additions      int
-	deletions      int
-	changedFiles   int
-	updatedAt      string
+	number           int
+	title            string
+	body             string
+	state            string
+	draft            bool
+	author           string
+	headRef          string
+	headSHA          string
+	baseRef          string
+	merged           bool
+	mergedAt         string
+	mergeSHA         string
+	mergeable        string
+	mergeStateStatus string
+	reviewDecision   string
+	additions        int
+	deletions        int
+	changedFiles     int
+	updatedAt        string
 }
 
 type demoRerun struct {
@@ -67,7 +68,7 @@ func NewDemoClient(started time.Time) *DemoClient {
 			number: 15, title: "Add mobile Apple Pay button",
 			body:  "Adds Apple Pay express checkout button on mobile cart & checkout pages.\n\n- Renders Wallet button when `ApplePaySession.canMakePayments()` is true\n- Sends tokenized payment sheet payload to `CheckoutController#pay`",
 			state: "open", author: "mira", headRef: "apple-pay", headSHA: padSHA("9a2d5ef"), baseRef: "main",
-			mergeable: "MERGEABLE", reviewDecision: "REVIEW_REQUIRED", additions: 42, deletions: 8, changedFiles: 2,
+			mergeable: "MERGEABLE", mergeStateStatus: "BEHIND", reviewDecision: "REVIEW_REQUIRED", additions: 42, deletions: 8, changedFiles: 2,
 			updatedAt: isoAgo(75),
 		},
 		{
@@ -75,14 +76,14 @@ func NewDemoClient(started time.Time) *DemoClient {
 			body:  "Supports applying gift card codes during checkout and tracks remaining balance.",
 			state: "closed", merged: true, author: "mira", headRef: "gift-cards", headSHA: padSHA("c07a3de"), baseRef: "main",
 			mergedAt: isoAgo(192), mergeSHA: padSHA("4f1c2ab"),
-			mergeable: "UNKNOWN", reviewDecision: "APPROVED", additions: 118, deletions: 24, changedFiles: 3,
+			mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN", reviewDecision: "APPROVED", additions: 118, deletions: 24, changedFiles: 3,
 			updatedAt: isoAgo(192),
 		},
 		{
 			number: 13, title: "Show order totals with tax",
 			body:  "Computes VAT 21% line item and includes tax in order summary.\n\nNeeds conflict resolution against recent shipping cost rounding commit on `main`.",
 			state: "open", author: "tomas", headRef: "order-totals", headSHA: padSHA("b83e01d"), baseRef: "main",
-			mergeable: "CONFLICTING", reviewDecision: "CHANGES_REQUESTED", additions: 65, deletions: 19, changedFiles: 2,
+			mergeable: "CONFLICTING", mergeStateStatus: "DIRTY", reviewDecision: "CHANGES_REQUESTED", additions: 65, deletions: 19, changedFiles: 2,
 			updatedAt: isoAgo(26 * 60),
 		},
 		{
@@ -290,6 +291,27 @@ func (d *DemoClient) Put(ctx context.Context, path string, _ any) (Response, err
 		}
 		return Response{StatusCode: http.StatusNotFound}, ErrNotFound
 	}
+	// repos/{owner}/{repo}/pulls/{number}/update-branch
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "update-branch" {
+		num, _ := strconv.Atoi(parts[4])
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		for i := range d.prs {
+			if d.prs[i].number == num {
+				if d.prs[i].state != "open" || d.prs[i].merged {
+					return Response{StatusCode: http.StatusUnprocessableEntity}, fmt.Errorf("GitHub HTTP 422: Pull Request is not open")
+				}
+				if d.prs[i].mergeable == "CONFLICTING" {
+					return Response{StatusCode: http.StatusUnprocessableEntity}, fmt.Errorf("GitHub HTTP 422: merge conflict between base and head")
+				}
+				now := time.Now().UTC()
+				d.prs[i].mergeStateStatus = "CLEAN"
+				d.prs[i].updatedAt = demoISO(now)
+				return Response{StatusCode: http.StatusAccepted, Body: []byte(`{"message":"Updating pull request branch."}`)}, nil
+			}
+		}
+		return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+	}
 	return Response{StatusCode: http.StatusNotFound}, ErrNotFound
 }
 
@@ -300,6 +322,7 @@ func (d *DemoClient) MarkPRMergeable(num int) {
 	for i := range d.prs {
 		if d.prs[i].number == num {
 			d.prs[i].mergeable = "MERGEABLE"
+			d.prs[i].mergeStateStatus = "CLEAN"
 			d.prs[i].updatedAt = demoISO(time.Now().UTC())
 		}
 	}
@@ -427,6 +450,7 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 			"updatedAt":           p.updatedAt,
 			"mergedAt":            mergedAt,
 			"mergeable":           p.mergeable,
+			"mergeStateStatus":    p.mergeStateStatus,
 			"reviewDecision":      p.reviewDecision,
 			"additions":           p.additions,
 			"deletions":           p.deletions,

@@ -178,6 +178,8 @@ func (m *Model) renderPRsPanel(rect Rect, hits *[]Hitbox) string {
 		metaBadges := ""
 		if p.PR.Mergeable == "CONFLICTING" {
 			metaBadges += StyleBadBd.Render("⚡") + " "
+		} else if p.PR.State == "open" && !p.PR.Merged && p.PR.IsBehind() {
+			metaBadges += StyleWarn.Render("⇣") + " "
 		}
 		switch p.PR.ReviewDecision {
 		case "APPROVED":
@@ -274,6 +276,8 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	}
 	if p.PR.Mergeable == "CONFLICTING" {
 		noteParts = append(noteParts, "⚡ conflict")
+	} else if p.PR.State == "open" && !p.PR.Merged && p.PR.IsBehind() {
+		noteParts = append(noteParts, "⇣ behind "+p.PR.BaseRef)
 	}
 	switch p.PR.ReviewDecision {
 	case "APPROVED":
@@ -359,6 +363,8 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	if p.PR.State == "open" && !p.PR.Merged {
 		if p.PR.Mergeable == "CONFLICTING" {
 			rightBtns = append(rightBtns, prActionBtn{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
+		} else if p.PR.IsBehind() {
+			rightBtns = append(rightBtns, prActionBtn{RenderKeycap("U", "update", false), HitOpenUpdateBranchModal})
 		}
 		rightBtns = append(rightBtns,
 			prActionBtn{RenderKeycap("A", "review", false), HitOpenReviewModal},

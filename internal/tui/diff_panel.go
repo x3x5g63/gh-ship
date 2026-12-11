@@ -241,6 +241,11 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 				text   string
 				action HitAction
 			}{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
+		} else if p.PR.IsBehind() {
+			actionItems = append(actionItems, struct {
+				text   string
+				action HitAction
+			}{RenderKeycap("U", "update", false), HitOpenUpdateBranchModal})
 		}
 		actionItems = append(actionItems,
 			struct {

@@ -62,6 +62,7 @@ const (
 	HitToggleDiffRange
 	HitOpenReviewModal
 	HitOpenMergeModal
+	HitOpenUpdateBranchModal
 	HitOpenConflictModal
 	HitOpenRerunModal
 	HitToggleResolveThread

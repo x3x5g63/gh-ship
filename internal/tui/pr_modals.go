@@ -120,9 +120,9 @@ func RenderInlineCommentModal(bg string, p github.PRPipeline, target github.PRCo
 }
 
 // RenderMergeModal renders the centered confirmation modal for merging a PR ([M]).
-func RenderMergeModal(bg string, p github.PRPipeline, policy github.RepoMergePolicy, methodIdx int, commitTitle string, busy bool, termW, termH int) (string, Rect) {
-	modalW := clampInt(termW-8, 50, 78)
-	modalH := clampInt(termH-6, 14, 17)
+func RenderMergeModal(bg string, p github.PRPipeline, baseBuild *github.Build, policy github.RepoMergePolicy, methodIdx int, commitTitle string, busy bool, termW, termH int) (string, Rect) {
+	modalW := clampInt(termW-8, 52, 82)
+	modalH := clampInt(termH-6, 14, 19)
 	innerW := modalW - 2
 
 	methods := policy.AllowedMethods()
@@ -146,12 +146,25 @@ func RenderMergeModal(bg string, p github.PRPipeline, policy github.RepoMergePol
 		review = "NONE"
 	}
 	readiness := fmt.Sprintf(" checks: %s · review: %s · mergeable: %s", checksState, review, mergeable)
+	if p.PR.MergeStateStatus != "" && p.PR.MergeStateStatus != "UNKNOWN" {
+		readiness += " · state: " + p.PR.MergeStateStatus
+	}
 	if mergeable == "CONFLICTING" {
 		lines = append(lines, StyleBadBd.Render(TruncateText(" ⚠ CONFLICTING — press [X] to resolve conflicts in isolated worktree", innerW-1)))
 	} else if p.HasChecks && p.Checks.State == "failure" {
 		lines = append(lines, StyleBad.Render(TruncateText(" ⚠"+readiness, innerW-1)))
 	} else {
 		lines = append(lines, StyleDim.Render(TruncateText(readiness, innerW-1)))
+	}
+
+	baseFailing := baseBuild != nil && (baseBuild.State == "failure" || baseBuild.Failing)
+	if p.PR.IsBehind() && mergeable != "CONFLICTING" {
+		lines = append(lines, StyleAccentBd.Render(TruncateText(fmt.Sprintf(" ⚠ branch is behind %s — checks ran on an older base ([U] update)", p.PR.BaseRef), innerW-1)))
+	}
+	if baseFailing {
+		lines = append(lines, StyleBadBd.Render(TruncateText(fmt.Sprintf(" ⚠ base branch %s (%s) is failing — post-merge CI may fail", p.PR.BaseRef, baseBuild.SHA), innerW-1)))
+	} else if baseBuild != nil && github.IsActive(baseBuild.State) {
+		lines = append(lines, StyleWarn.Render(TruncateText(fmt.Sprintf(" • base branch %s (%s) build is running", p.PR.BaseRef, baseBuild.SHA), innerW-1)))
 	}
 	lines = append(lines, StyleDim.Render(strings.Repeat("─", innerW)))
 
@@ -175,19 +188,85 @@ func RenderMergeModal(bg string, p github.PRPipeline, policy github.RepoMergePol
 	lines = append(lines, " "+StyleAccentBd.Render(">")+" "+TruncateText(prompt, innerW-4))
 	lines = append(lines, "")
 
-	footer := RenderKeycap("Enter", "confirm "+methods[methodIdx]+" merge", true) + "   " +
-		RenderKeycap("Tab", "method", false) + "   " +
-		RenderKeycap("Esc", "cancel", false)
+	footerParts := []string{
+		RenderKeycap("Enter", "confirm "+methods[methodIdx]+" merge", true),
+		RenderKeycap("Tab", "method", false),
+	}
+	if p.PR.IsBehind() && mergeable != "CONFLICTING" {
+		footerParts = append(footerParts, RenderKeycap("U", "update branch", false))
+	}
+	footerParts = append(footerParts, RenderKeycap("Esc", "cancel", false))
+	footer := strings.Join(footerParts, "   ")
 	if busy {
 		footer = StyleAccent.Render("merging pull request…")
 	}
 	lines = append(lines, " "+footer)
 
 	border := ColorAccent
-	if mergeable == "CONFLICTING" {
+	if mergeable == "CONFLICTING" || baseFailing {
 		border = ColorBad
+	} else if p.PR.IsBehind() || (p.HasChecks && p.Checks.State == "failure") {
+		border = ColorWarn
 	}
 	panel := RenderPanel(fmt.Sprintf("merge #%d", p.PR.Number), "", "esc cancels", ColorDim, modalW, modalH, true, border, strings.Join(lines, "\n"))
+	return OverlayPanel(bg, panel, termW, termH, true)
+}
+
+// RenderUpdateBranchModal renders the centered confirmation modal for updating a PR branch from base ([U]).
+func RenderUpdateBranchModal(bg string, p github.PRPipeline, baseBuild *github.Build, busy bool, termW, termH int) (string, Rect) {
+	modalW := clampInt(termW-8, 52, 82)
+	modalH := clampInt(termH-6, 12, 16)
+	innerW := modalW - 2
+
+	shortHead := p.PR.HeadSHA
+	if len(shortHead) > 7 {
+		shortHead = shortHead[:7]
+	}
+	stateLbl := p.PR.MergeStateStatus
+	if stateLbl == "" {
+		stateLbl = "UNKNOWN"
+	}
+
+	var lines []string
+	lines = append(lines, " "+StyleBold.Render(TruncateText(fmt.Sprintf("#%d %s", p.PR.Number, p.PR.Title), innerW-2)))
+	lines = append(lines, StyleDim.Render(TruncateText(fmt.Sprintf(" %s ← %s · head: %s · state: %s", p.PR.HeadRef, p.PR.BaseRef, shortHead, stateLbl), innerW-1)))
+	lines = append(lines, StyleDim.Render(strings.Repeat("─", innerW)))
+
+	baseFailing := baseBuild != nil && (baseBuild.State == "failure" || baseBuild.Failing)
+	conflicting := p.PR.Mergeable == "CONFLICTING"
+	if conflicting {
+		lines = append(lines, StyleBadBd.Render(TruncateText(" ⚠ PR has merge conflicts — remote update-branch will be rejected", innerW-1)))
+		lines = append(lines, StyleDim.Render(TruncateText("   Press [X] to resolve conflicts locally in an isolated worktree.", innerW-1)))
+	} else {
+		lines = append(lines, StyleText.Render(TruncateText(fmt.Sprintf(" Merges origin/%s into %s on GitHub and triggers fresh CI checks.", p.PR.BaseRef, p.PR.HeadRef), innerW-1)))
+		if baseFailing {
+			lines = append(lines, StyleBadBd.Render(TruncateText(fmt.Sprintf(" ⚠ base branch %s (%s) is failing — updated PR checks may fail too", p.PR.BaseRef, baseBuild.SHA), innerW-1)))
+		} else if p.PR.IsBehind() {
+			lines = append(lines, StyleAccent.Render(TruncateText(fmt.Sprintf(" • branch is behind %s; updating validates against latest base", p.PR.BaseRef), innerW-1)))
+		} else {
+			lines = append(lines, StyleDim.Render(TruncateText(" • branch is not marked behind; GitHub will fast-forward if newer", innerW-1)))
+		}
+	}
+	lines = append(lines, "")
+
+	var footer string
+	if conflicting {
+		footer = RenderKeycap("X", "resolve conflicts", true) + "   " + RenderKeycap("Esc/n", "cancel", false)
+	} else {
+		footer = RenderKeycap("Enter/y", "confirm update branch", true) + "   " + RenderKeycap("Esc/n", "cancel", false)
+	}
+	if busy {
+		footer = StyleAccent.Render("updating PR branch from base…")
+	}
+	lines = append(lines, " "+footer)
+
+	border := ColorAccent
+	if conflicting || baseFailing {
+		border = ColorBad
+	} else if p.PR.IsBehind() {
+		border = ColorWarn
+	}
+	panel := RenderPanel(fmt.Sprintf("update #%d", p.PR.Number), "", "esc cancels", ColorDim, modalW, modalH, true, border, strings.Join(lines, "\n"))
 	return OverlayPanel(bg, panel, termW, termH, true)
 }
 

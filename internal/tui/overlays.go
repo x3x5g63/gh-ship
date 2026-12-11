@@ -287,6 +287,7 @@ func RenderHelpModal(bg string, termW, termH int) string {
 		{"i / V", "inline diff comment / range"},
 		{"x", "resolve / unresolve comment thread"},
 		{"A", "review / approve pr"},
+		{"U", "update pr branch from base"},
 		{"M", "merge pr"},
 		{"R", "rerun failed / all workflow jobs"},
 		{"X", "resolve pr conflicts (worktree)"},

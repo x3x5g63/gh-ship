@@ -170,6 +170,7 @@ type PullRequest struct {
 	MergedAt            string
 	MergeCommitSHA      string
 	Mergeable           string // MERGEABLE, CONFLICTING, UNKNOWN, or ""
+	MergeStateStatus    string // CLEAN, BEHIND, BLOCKED, DIRTY, DRAFT, HAS_HOOKS, UNKNOWN, UNSTABLE, or ""
 	ReviewDecision      string // APPROVED, CHANGES_REQUESTED, REVIEW_REQUIRED, or ""
 	Additions           int
 	Deletions           int
@@ -178,6 +179,11 @@ type PullRequest struct {
 	MaintainerCanModify bool
 	URL                 string
 	UpdatedAt           string
+}
+
+// IsBehind reports whether the PR head branch is behind its base branch.
+func (p PullRequest) IsBehind() bool {
+	return p.MergeStateStatus == "BEHIND"
 }
 
 // LifecycleState returns a canonical label: "draft", "open", "merged", or "closed".

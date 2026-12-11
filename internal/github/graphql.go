@@ -22,6 +22,7 @@ const PRListGraphQLQuery = `query($owner: String!, $name: String!) {
         updatedAt
         mergedAt
         mergeable
+        mergeStateStatus
         reviewDecision
         additions
         deletions
@@ -58,6 +59,7 @@ func ParsePRListGraphQL(raw []byte) ([]PullRequest, RepoMergePolicy, error) {
 						UpdatedAt           string `json:"updatedAt"`
 						MergedAt            string `json:"mergedAt"`
 						Mergeable           string `json:"mergeable"`
+						MergeStateStatus    string `json:"mergeStateStatus"`
 						ReviewDecision      string `json:"reviewDecision"`
 						Additions           int    `json:"additions"`
 						Deletions           int    `json:"deletions"`
@@ -129,6 +131,7 @@ func ParsePRListGraphQL(raw []byte) ([]PullRequest, RepoMergePolicy, error) {
 			MergedAt:            n.MergedAt,
 			MergeCommitSHA:      mergeSHA,
 			Mergeable:           n.Mergeable,
+			MergeStateStatus:    n.MergeStateStatus,
 			ReviewDecision:      n.ReviewDecision,
 			Additions:           n.Additions,
 			Deletions:           n.Deletions,

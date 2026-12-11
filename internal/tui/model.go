@@ -80,6 +80,7 @@ type Model struct {
 	mergeModalOpen    bool
 	mergeMethodIdx    int
 	mergeTitle        string
+	updateModalOpen   bool
 	rerunModalOpen    bool
 	rerunModeIdx      int
 	conflictModalOpen bool
@@ -230,6 +231,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if m.mergeModalOpen {
 		return m.handleMergeModalKey(msg)
 	}
+	if m.updateModalOpen {
+		return m.handleUpdateModalKey(msg)
+	}
 	if m.rerunModalOpen {
 		return m.handleRerunModalKey(msg)
 	}
@@ -308,6 +312,11 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "M":
 		if m.ctrl.View == app.ViewPRs {
 			m.openMergeModal()
+			return m, nil
+		}
+	case "U":
+		if m.ctrl.View == app.ViewPRs {
+			m.openUpdateBranchModal()
 			return m, nil
 		}
 	case "X":
@@ -589,10 +598,11 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.reviewModalOpen || m.mergeModalOpen || m.inlineModalOpen || m.conflictModalOpen || m.rerunModalOpen {
+	if m.reviewModalOpen || m.mergeModalOpen || m.updateModalOpen || m.inlineModalOpen || m.conflictModalOpen || m.rerunModalOpen {
 		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && !m.modalRect.Contains(msg.X, msg.Y) {
 			m.reviewModalOpen = false
 			m.mergeModalOpen = false
+			m.updateModalOpen = false
 			m.inlineModalOpen = false
 			m.rerunModalOpen = false
 			if m.conflictModalOpen && m.ctrl.ConflictSession == nil && !m.ctrl.ConflictBusy {
@@ -689,6 +699,9 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case HitOpenMergeModal:
 			m.openMergeModal()
+			return m, nil
+		case HitOpenUpdateBranchModal:
+			m.openUpdateBranchModal()
 			return m, nil
 		case HitOpenConflictModal:
 			m.openConflictModal()
@@ -1068,6 +1081,18 @@ func (m *Model) openMergeModal() {
 	m.mergeTitle = ""
 }
 
+func (m *Model) openUpdateBranchModal() {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	if p.PR.State != "open" || p.PR.Merged {
+		m.showToast("PR is already closed or merged")
+		return
+	}
+	m.updateModalOpen = true
+}
+
 func (m *Model) handleReviewModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
@@ -1217,6 +1242,13 @@ func (m *Model) handleMergeModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.mergeTitle += "X"
+	case "U":
+		if m.mergeTitle == "" {
+			m.mergeModalOpen = false
+			m.openUpdateBranchModal()
+			return m, nil
+		}
+		m.mergeTitle += "U"
 	case "backspace", "ctrl+h":
 		runes := []rune(m.mergeTitle)
 		if len(runes) > 0 {
@@ -1228,6 +1260,33 @@ func (m *Model) handleMergeModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(msg.Runes) > 0 {
 			m.mergeTitle += string(msg.Runes)
 		}
+	}
+	return m, nil
+}
+
+func (m *Model) handleUpdateModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.updateModalOpen = false
+		return m, nil
+	}
+	switch msg.String() {
+	case "esc", "n", "N":
+		m.updateModalOpen = false
+		return m, nil
+	case "X":
+		if p.PR.Mergeable == "CONFLICTING" {
+			m.updateModalOpen = false
+			m.openConflictModal()
+			return m, nil
+		}
+	case "enter", "y", "Y":
+		if p.PR.Mergeable == "CONFLICTING" {
+			m.showToast("cannot update branch: resolve merge conflicts first ([X])")
+			return m, nil
+		}
+		m.updateModalOpen = false
+		return m, m.ctrl.UpdatePRBranch(p.PR.Number, p.PR.HeadSHA)
 	}
 	return m, nil
 }
@@ -1573,7 +1632,23 @@ func (m *Model) View() string {
 	if m.mergeModalOpen {
 		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
 			m.hits = m.hits[:0]
-			view, mr := RenderMergeModal(bg, p, m.ctrl.MergePolicy, m.mergeMethodIdx, m.mergeTitle, m.ctrl.PRMutating, w, h)
+			var basePtr *github.Build
+			if b, okBase := m.ctrl.LatestBranchBuild(p.PR.BaseRef); okBase {
+				basePtr = &b
+			}
+			view, mr := RenderMergeModal(bg, p, basePtr, m.ctrl.MergePolicy, m.mergeMethodIdx, m.mergeTitle, m.ctrl.PRMutating, w, h)
+			m.modalRect = mr
+			return view
+		}
+	}
+	if m.updateModalOpen {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			m.hits = m.hits[:0]
+			var basePtr *github.Build
+			if b, okBase := m.ctrl.LatestBranchBuild(p.PR.BaseRef); okBase {
+				basePtr = &b
+			}
+			view, mr := RenderUpdateBranchModal(bg, p, basePtr, m.ctrl.PRMutating, w, h)
 			m.modalRect = mr
 			return view
 		}

@@ -291,3 +291,33 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 		t.Fatalf("expected PRRT_demo_5001 resolved=false after reopen, got %+v", cms)
 	}
 }
+
+func TestControllerLatestBranchBuildAndUpdatePRBranch(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := NewController(demo, Options{
+		Repo:        "acme/storefront",
+		Demo:        true,
+		NoNotify:    true,
+		DisablePoll: true,
+	})
+	drainCmds(t, ctrl, ctrl.Init())
+
+	// LatestBranchBuild ignores pull_request runs and returns the latest push build on main (4f1c2ab).
+	mainBuild, ok := ctrl.LatestBranchBuild("main")
+	if !ok || mainBuild.SHA != "4f1c2ab" || mainBuild.Event != "push" {
+		t.Fatalf("expected latest main push build 4f1c2ab, got ok=%v build=%+v", ok, mainBuild)
+	}
+
+	p15, ok := ctrl.SelectedPRPipeline()
+	if !ok || !p15.PR.IsBehind() {
+		t.Fatalf("expected PR #15 initially BEHIND, got %+v", p15.PR)
+	}
+	drainCmds(t, ctrl, ctrl.UpdatePRBranch(15, p15.PR.HeadSHA))
+	if toast := ctrl.ConsumeToast(); !strings.Contains(toast, "updated PR #15") {
+		t.Fatalf("expected update branch toast, got %q", toast)
+	}
+	p15After, _ := ctrl.SelectedPRPipeline()
+	if p15After.PR.IsBehind() || p15After.PR.MergeStateStatus != "CLEAN" {
+		t.Fatalf("expected PR #15 CLEAN after UpdatePRBranch, got %+v", p15After.PR)
+	}
+}

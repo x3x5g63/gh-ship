@@ -402,3 +402,48 @@ func TestDiffResolveAndUnresolveThread(t *testing.T) {
 		t.Fatalf("expected 💬 comment restored after second x:\n%s", afterReopen)
 	}
 }
+
+func TestBehindWarningBaseFailureWarningAndUpdateBranchModal(t *testing.T) {
+	demo := github.NewDemoClient(time.Now())
+	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
+	m := NewModel(ctrl)
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+	drainModelCmds(t, m, m.Init())
+
+	// PR #15 is BEHIND main: summary shows behind badge and [U] update button.
+	initial := m.View()
+	if !strings.Contains(initial, "behind main") || !strings.Contains(initial, "update") {
+		t.Fatalf("expected behind main badge and update button for PR #15:\n%s", initial)
+	}
+
+	// Open Merge modal [M]: shows BEHIND warning + [U] update branch footer.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'M'}})
+	mergeView := m.View()
+	if !m.mergeModalOpen || !strings.Contains(mergeView, "branch is behind main") || !strings.Contains(mergeView, "update branch") {
+		t.Fatalf("expected BEHIND warning in merge modal:\n%s", mergeView)
+	}
+
+	// Simulate failing base branch build and verify RenderMergeModal warns about post-merge CI.
+	failingBase := github.Build{SHA: "deadbeef", Branch: "main", State: "failure"}
+	p15, _ := ctrl.SelectedPRPipeline()
+	warnView, _ := RenderMergeModal(m.renderMainView(140, 40), p15, &failingBase, ctrl.MergePolicy, 0, "", false, 140, 40)
+	if !strings.Contains(warnView, "base branch main (deadbeef) is failing") {
+		t.Fatalf("expected failing base branch warning in merge modal:\n%s", warnView)
+	}
+
+	// Press 'U' inside Merge modal to switch directly to Update Branch confirmation modal, then confirm.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'U'}})
+	if m.mergeModalOpen || !m.updateModalOpen {
+		t.Fatalf("expected U from merge modal to open updateModalOpen, got merge=%v update=%v", m.mergeModalOpen, m.updateModalOpen)
+	}
+	updateView := m.View()
+	if !strings.Contains(updateView, "update #15") || !strings.Contains(updateView, "confirm update branch") {
+		t.Fatalf("expected update branch confirmation modal:\n%s", updateView)
+	}
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainModelCmds(t, m, cmd)
+	p15After, _ := ctrl.SelectedPRPipeline()
+	if p15After.PR.IsBehind() || p15After.PR.MergeStateStatus != "CLEAN" {
+		t.Fatalf("expected PR #15 CLEAN after confirming update branch, got %+v", p15After.PR)
+	}
+}

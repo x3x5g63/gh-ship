@@ -565,3 +565,32 @@ func TestParseAndResolveReviewThreads(t *testing.T) {
 		t.Fatalf("expected thread resolved=false after unresolve, got %+v", afterReopen)
 	}
 }
+
+func TestMergeStateStatusAndUpdateBranch(t *testing.T) {
+	demo := NewDemoClient(time.Now())
+	gqlResp, err := demo.GraphQL(t.Context(), PRListGraphQLQuery, nil)
+	if err != nil {
+		t.Fatalf("GraphQL PRList error: %v", err)
+	}
+	prs, _, err := ParsePRListGraphQL(gqlResp.Body)
+	if err != nil {
+		t.Fatalf("ParsePRListGraphQL error: %v", err)
+	}
+	if prs[0].Number != 15 || !prs[0].IsBehind() || prs[0].MergeStateStatus != "BEHIND" {
+		t.Fatalf("expected PR #15 MergeStateStatus=BEHIND, got %+v", prs[0])
+	}
+
+	if _, err := demo.Put(t.Context(), "repos/acme/storefront/pulls/13/update-branch", map[string]any{}); err == nil {
+		t.Fatal("expected update-branch on conflicting PR #13 to return error")
+	}
+	resp, err := demo.Put(t.Context(), "repos/acme/storefront/pulls/15/update-branch", map[string]any{"expected_head_sha": prs[0].HeadSHA})
+	if err != nil || resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("expected 202 Accepted from update-branch on PR #15, got status=%d err=%v", resp.StatusCode, err)
+	}
+
+	afterResp, _ := demo.GraphQL(t.Context(), PRListGraphQLQuery, nil)
+	afterPRs, _, _ := ParsePRListGraphQL(afterResp.Body)
+	if afterPRs[0].IsBehind() || afterPRs[0].MergeStateStatus != "CLEAN" {
+		t.Fatalf("expected PR #15 MergeStateStatus=CLEAN after update-branch, got %+v", afterPRs[0])
+	}
+}

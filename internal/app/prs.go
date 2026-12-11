@@ -566,6 +566,50 @@ func (c *Controller) PostInlineComment(prNum int, commitID string, comment githu
 	}
 }
 
+// LatestBranchBuild returns the newest non-PR build on branch (e.g. a PR's target base branch).
+func (c *Controller) LatestBranchBuild(branch string) (github.Build, bool) {
+	if branch == "" {
+		return github.Build{}, false
+	}
+	var best github.Build
+	found := false
+	for _, b := range c.AllBuilds {
+		if !b.IsBuild || b.Branch != branch || b.State == "skipped" {
+			continue
+		}
+		if b.Event == "pull_request" || b.Event == "pull_request_target" {
+			continue
+		}
+		if !found || github.Ms(b.StartedAt) > github.Ms(best.StartedAt) {
+			best = b
+			found = true
+		}
+	}
+	return best, found
+}
+
+// UpdatePRBranch merges the latest base branch into prNum on GitHub via PUT .../update-branch.
+func (c *Controller) UpdatePRBranch(prNum int, headSHA string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/update-branch", repo, prNum)
+	var payload any
+	if headSHA != "" {
+		payload = map[string]any{"expected_head_sha": headSHA}
+	}
+	toast := fmt.Sprintf("updated PR #%d branch from base — refreshing checks", prNum)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.Put(ctx, path, payload)
+		return prMutationMsg{repo: repo, prNum: prNum, toast: toast, err: err}
+	}
+}
+
 // MergePR merges prNum using the chosen method ("squash", "merge", or "rebase").
 func (c *Controller) MergePR(prNum int, method, commitTitle string) tea.Cmd {
 	if c.Repo == "" || prNum <= 0 || c.PRMutating {
