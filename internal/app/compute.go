@@ -805,6 +805,7 @@ func (c *Controller) Show(asked, sha string) tea.Cmd {
 		c.prExtraRuns = make(map[string][]github.Run)
 		c.prShaFetched = make(map[string]bool)
 		c.prFiles = make(map[int]cachedPRFiles)
+		c.prFilesLoadingKey = ""
 		c.prComments = make(map[int][]github.PRComment)
 		c.PRFilesLoading = false
 		c.PRFilesError = ""
@@ -812,7 +813,6 @@ func (c *Controller) Show(asked, sha string) tea.Cmd {
 		c.CleanupConflictSession()
 		c.MergePolicy = github.RepoMergePolicy{}
 		c.prevPRMerged = make(map[int]bool)
-		c.prevPostMerge = make(map[int]string)
 		c.DefaultBranch = ""
 		c.defaultBranchOf = ""
 		c.etags = make(map[string]github.Response)
@@ -898,8 +898,14 @@ func (c *Controller) StepEnd(stepIndex int) int {
 	return len(c.LogLines) - 1
 }
 
-// ShareURL returns the GitHub URL for the selected job (or run).
+// ShareURL returns the GitHub URL for the selected PR (in prs view) or job/run (in runs view).
 func (c *Controller) ShareURL() string {
+	if c.View == ViewPRs {
+		if p, ok := c.SelectedPRPipeline(); ok {
+			return p.PR.URL
+		}
+		return ""
+	}
 	job, hasJob := c.SelectedJob()
 	build, hasBuild := c.SelectedBuild()
 	var run *github.Run
@@ -923,19 +929,14 @@ func (c *Controller) ShareURL() string {
 	if u := github.ShareURL(c.Repo, jobPtr, run); u != "" {
 		return u
 	}
-	if c.View == ViewPRs {
-		if p, ok := c.SelectedPRPipeline(); ok {
-			return p.PR.URL
-		}
-	}
 	return ""
 }
 
 // OpenURL returns the GitHub URL anchored to the currently selected step if any.
 func (c *Controller) OpenURL() string {
 	url := c.ShareURL()
-	if url == "" {
-		return ""
+	if url == "" || c.View == ViewPRs {
+		return url
 	}
 	if _, ok := c.SelectedJob(); ok && c.SelectedStep >= 0 && c.SelectedStep < len(c.Steps) {
 		num := c.Steps[c.SelectedStep].Number

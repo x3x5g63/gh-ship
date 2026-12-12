@@ -123,6 +123,16 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 	if len(ctrl.PRPipelines) != 5 {
 		t.Fatalf("expected 5 demo PR pipelines, got %d", len(ctrl.PRPipelines))
 	}
+	if len(ctrl.Jobs) != 0 || len(ctrl.Steps) != 0 {
+		t.Fatalf("expected prs view not to load jobs/steps monitoring panels, got jobs=%d steps=%d", len(ctrl.Jobs), len(ctrl.Steps))
+	}
+	if files, ok := ctrl.PRFiles(15); !ok || len(files) != 2 {
+		t.Fatalf("expected selected PR #15 files auto-loaded in prs view, got ok=%v len=%d", ok, len(files))
+	}
+	if url := ctrl.ShareURL(); !strings.Contains(url, "/pull/15") {
+		t.Fatalf("expected ShareURL in prs view to return PR URL, got %q", url)
+	}
+
 	// Move to merged PR #14: auto-focuses Post-Merge stage on main, [t] switches to PR Checks.
 	drainCmds(t, ctrl, ctrl.SelectPR(14))
 	if ctrl.PRStage != github.StagePostMerge {
@@ -132,6 +142,21 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 	if !ok || postBuild.State != "running" || postBuild.SHA != "4f1c2ab" {
 		t.Fatalf("expected Post-Merge build 4f1c2ab running, got %+v", postBuild)
 	}
+	// Jumping to runs view from PR #14 Post-Merge focuses commit 4f1c2ab and links back to PR #14.
+	drainCmds(t, ctrl, ctrl.ToggleView())
+	if ctrl.View != ViewRuns {
+		t.Fatalf("expected ToggleView to enter ViewRuns, got %q", ctrl.View)
+	}
+	if b, ok := ctrl.SelectedBuild(); !ok || b.SHA != "4f1c2ab" {
+		t.Fatalf("expected runs view focused on Post-Merge commit 4f1c2ab, got %+v", b)
+	} else if linkedPR, linkedStage, linked := ctrl.LinkedPRForBuild(b); !linked || linkedPR.PR.Number != 14 || linkedStage != github.StagePostMerge {
+		t.Fatalf("expected LinkedPRForBuild (#14, post_merge), got ok=%v pr=#%d stage=%q", linked, linkedPR.PR.Number, linkedStage)
+	}
+	drainCmds(t, ctrl, ctrl.ToggleView())
+	if ctrl.View != ViewPRs || ctrl.SelectedPR != 14 || ctrl.PRStage != github.StagePostMerge {
+		t.Fatalf("expected ToggleView back to PR #14 Post-Merge, got view=%q pr=#%d stage=%q", ctrl.View, ctrl.SelectedPR, ctrl.PRStage)
+	}
+
 	drainCmds(t, ctrl, ctrl.TogglePRStage())
 	if ctrl.PRStage != github.StageChecks {
 		t.Fatalf("expected TogglePRStage to switch to StageChecks, got %q", ctrl.PRStage)
@@ -139,6 +164,16 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 	checksBuild, ok := ctrl.SelectedBuild()
 	if !ok || checksBuild.State != "success" || checksBuild.SHA != "c07a3de" {
 		t.Fatalf("expected PR Checks build c07a3de passed, got %+v", checksBuild)
+	}
+	drainCmds(t, ctrl, ctrl.ToggleView())
+	if b, ok := ctrl.SelectedBuild(); !ok || b.SHA != "c07a3de" {
+		t.Fatalf("expected runs view focused on PR #14 Checks commit c07a3de, got %+v", b)
+	} else if linkedPR, linkedStage, linked := ctrl.LinkedPRForBuild(b); !linked || linkedPR.PR.Number != 14 || linkedStage != github.StageChecks {
+		t.Fatalf("expected LinkedPRForBuild (#14, checks), got ok=%v pr=#%d stage=%q", linked, linkedPR.PR.Number, linkedStage)
+	}
+	drainCmds(t, ctrl, ctrl.ToggleView())
+	if ctrl.View != ViewPRs || ctrl.SelectedPR != 14 || ctrl.PRStage != github.StageChecks {
+		t.Fatalf("expected ToggleView back to PR #14 Checks, got view=%q pr=#%d stage=%q", ctrl.View, ctrl.SelectedPR, ctrl.PRStage)
 	}
 
 	// Simulate open -> merged transition on PR #15 and verify automatic handoff to Post-Merge.

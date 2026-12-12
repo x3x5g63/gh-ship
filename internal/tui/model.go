@@ -46,17 +46,17 @@ type Model struct {
 	width  int
 	height int
 
-	focusPanel  string // builds, jobs, steps, log
-	tall        bool
-	wrap        bool
-	helpVisible bool
+	focusPanel   string // builds, jobs, steps, log
+	preTallFocus string
+	tall         bool
+	wrap         bool
+	helpVisible  bool
 
 	repoMenuOpen bool
 	repoQuery    string
 	repoSelected int
 	repoScroll   int
 
-	prDiffOpen          bool
 	diffFileIdx         int
 	diffFilesScroll     int
 	diffScroll          int
@@ -116,6 +116,7 @@ func NewModel(ctrl *app.Controller) *Model {
 		ctrl:          ctrl,
 		focusPanel:    "builds",
 		wrap:          true,
+		diffFileIdx:   -1,
 		diffAnchorIdx: -1,
 		draftComments: make(map[int][]github.PRComment),
 		logFollow:     true,
@@ -123,6 +124,31 @@ func NewModel(ctrl *app.Controller) *Model {
 		failureIndex:  -1,
 		repoMenuOpen:  ctrl.Repo == "",
 	}
+}
+
+func (m *Model) toggleTall() {
+	if !m.tall {
+		m.preTallFocus = m.focusPanel
+		m.tall = true
+		m.focusPanel = "log"
+		return
+	}
+	m.exitTall()
+}
+
+func (m *Model) exitTall() {
+	m.tall = false
+	if m.preTallFocus != "" {
+		m.focusPanel = m.preTallFocus
+		m.preTallFocus = ""
+	}
+}
+func (m *Model) resetPRDiffCursor() {
+	m.diffFileIdx = -1
+	m.diffFilesScroll = 0
+	m.diffScroll = 0
+	m.diffCursorIdx = 0
+	m.diffAnchorIdx = -1
 }
 
 func scheduleUITick() tea.Cmd {
@@ -254,13 +280,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.helpVisible = !m.helpVisible
 	case "esc":
 		if m.tall {
-			m.tall = false
-		} else if m.prDiffOpen {
-			if m.diffAnchorIdx >= 0 {
-				m.diffAnchorIdx = -1
-			} else {
-				m.prDiffOpen = false
-			}
+			m.exitTall()
+		} else if m.ctrl.View == app.ViewPRs && m.diffAnchorIdx >= 0 {
+			m.diffAnchorIdx = -1
 		}
 	case "g":
 		m.helpVisible = false
@@ -276,32 +298,28 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "v":
 		cmd := m.ctrl.ToggleView()
 		m.buildsScroll = 0
-		m.prDiffOpen = false
+		m.focusPanel = "builds"
+		m.tall = false
+		m.preTallFocus = ""
+		m.resetPRDiffCursor()
 		m.syncLogReset()
 		return m, cmd
 	case "t":
 		if m.ctrl.View == app.ViewPRs {
-			m.prDiffOpen = false
-			cmd := m.ctrl.TogglePRStage()
-			m.syncLogReset()
-			return m, cmd
-		}
-	case "d":
-		if m.ctrl.View == app.ViewPRs {
-			return m.togglePRDiff()
+			return m, m.ctrl.TogglePRStage()
 		}
 	case "i":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			m.openInlineCommentModal()
 			return m, nil
 		}
 	case "V":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			m.toggleDiffRange()
 			return m, nil
 		}
 	case "x":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			return m, m.toggleResolveThreadAtCursor()
 		}
 	case "A":
@@ -348,7 +366,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Job / Diff panel navigation
 	case "l", "right", "tab":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			switch m.focusPanel {
 			case "builds":
 				m.focusPanel = "steps"
@@ -362,7 +380,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.syncLogReset()
 		return m, cmd
 	case "h", "left", "shift+tab":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			switch m.focusPanel {
 			case "log":
 				m.focusPanel = "steps"
@@ -378,33 +396,41 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	// Step / Diff file navigation
 	case "n":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			m.moveDiffFile(1)
 		} else {
 			m.moveStep(1)
 		}
 	case "p":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			m.moveDiffFile(-1)
 		} else {
 			m.moveStep(-1)
 		}
 
-	// Failure navigation
+	// Failure navigation (runs view)
 	case "e":
-		m.jumpToFailure(m.failureIndex + 1)
+		if m.ctrl.View == app.ViewRuns {
+			m.jumpToFailure(m.failureIndex + 1)
+		}
 	case "E":
-		m.jumpToFailure(m.failureIndex - 1)
+		if m.ctrl.View == app.ViewRuns {
+			m.jumpToFailure(m.failureIndex - 1)
+		}
 
 	// Sharing & browser
 	case "c":
 		m.copyLink()
 	case "y":
-		m.copyFailure()
+		if m.ctrl.View == app.ViewRuns {
+			m.copyFailure()
+		}
 	case "C":
-		m.copyFullLog()
+		if m.ctrl.View == app.ViewRuns {
+			m.copyFullLog()
+		}
 	case "enter":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen && m.focusPanel == "steps" {
+		if m.ctrl.View == app.ViewPRs && m.focusPanel == "steps" {
 			m.focusPanel = "log"
 			return m, nil
 		}
@@ -416,54 +442,66 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			_ = state.OpenURL(context.Background(), url)
 		}
 
-	// Previous main comparison
+	// Previous main comparison (runs view)
 	case "b":
-		m.focusPanel = "builds"
-		cmd := m.ctrl.SelectPrevious()
-		m.syncLogReset()
-		return m, cmd
+		if m.ctrl.View == app.ViewRuns {
+			m.focusPanel = "builds"
+			cmd := m.ctrl.SelectPrevious()
+			m.syncLogReset()
+			return m, cmd
+		}
 	case "B":
-		m.focusPanel = "builds"
-		cmd := m.ctrl.SelectCameFrom()
-		m.syncLogReset()
-		return m, cmd
+		if m.ctrl.View == app.ViewRuns {
+			m.focusPanel = "builds"
+			cmd := m.ctrl.SelectCameFrom()
+			m.syncLogReset()
+			return m, cmd
+		}
 
 	// View modes & filters
 	case "z":
-		m.tall = !m.tall
-		if m.tall {
-			m.focusPanel = "log"
-		}
+		m.toggleTall()
 	case "w":
-		m.toggleWrap()
+		if m.ctrl.View == app.ViewRuns {
+			m.toggleWrap()
+		}
 	case "m":
 		m.focusPanel = "builds"
-		var cmd tea.Cmd
 		if m.ctrl.View == app.ViewPRs {
-			cmd = m.ctrl.TogglePROpen()
-		} else {
-			cmd = m.ctrl.ToggleMain()
+			prev := m.ctrl.SelectedPR
+			cmd := m.ctrl.TogglePROpen()
+			if m.ctrl.SelectedPR != prev {
+				m.resetPRDiffCursor()
+			}
+			return m, cmd
 		}
+		cmd := m.ctrl.ToggleMain()
 		m.syncLogReset()
 		return m, cmd
 	case "f":
 		m.focusPanel = "builds"
-		var cmd tea.Cmd
 		if m.ctrl.View == app.ViewPRs {
-			cmd = m.ctrl.TogglePRMine()
-		} else {
-			cmd = m.ctrl.ToggleBranch()
+			prev := m.ctrl.SelectedPR
+			cmd := m.ctrl.TogglePRMine()
+			if m.ctrl.SelectedPR != prev {
+				m.resetPRDiffCursor()
+			}
+			return m, cmd
 		}
+		cmd := m.ctrl.ToggleBranch()
 		m.syncLogReset()
 		return m, cmd
 	case "a":
 		m.focusPanel = "builds"
-		var cmd tea.Cmd
 		if m.ctrl.View == app.ViewPRs {
-			cmd = m.ctrl.TogglePRRunning()
-		} else {
-			cmd = m.ctrl.ToggleRunning()
+			prev := m.ctrl.SelectedPR
+			cmd := m.ctrl.TogglePRRunning()
+			if m.ctrl.SelectedPR != prev {
+				m.resetPRDiffCursor()
+			}
+			return m, cmd
 		}
+		cmd := m.ctrl.ToggleRunning()
 		m.syncLogReset()
 		return m, cmd
 	case "s":
@@ -480,7 +518,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "pgup", "ctrl+u":
 		m.scrollContentBy(-max(1, m.activeViewHeight()*9/10))
 	case "home":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			m.diffScroll = 0
 		} else {
 			m.focusPanel = "log"
@@ -489,7 +527,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.pendingJump = &pendingLogJump{kind: jumpTop}
 		}
 	case "end":
-		if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
 			m.diffScroll = max(0, m.lastDiffRows-m.lastDiffViewH)
 		} else {
 			m.focusPanel = "log"
@@ -502,11 +540,21 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "1":
 		m.focusPanel = "builds"
 	case "2":
-		m.focusPanel = "jobs"
+		if m.ctrl.View == app.ViewPRs {
+			m.focusPanel = "steps"
+		} else {
+			m.focusPanel = "jobs"
+		}
 	case "3":
-		m.focusPanel = "steps"
+		if m.ctrl.View == app.ViewPRs {
+			m.focusPanel = "log"
+		} else {
+			m.focusPanel = "steps"
+		}
 	case "4":
-		m.focusPanel = "log"
+		if m.ctrl.View == app.ViewRuns {
+			m.focusPanel = "log"
+		}
 	}
 	return m, nil
 }
@@ -561,6 +609,9 @@ func (m *Model) handleRepoMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 func (m *Model) pickRepo(name string) (tea.Model, tea.Cmd) {
 	m.repoMenuOpen = false
 	m.focusPanel = "builds"
+	m.tall = false
+	m.preTallFocus = ""
+	m.resetPRDiffCursor()
 	cmd := m.ctrl.Show(name, "")
 	m.syncLogReset()
 	return m, cmd
@@ -660,23 +711,17 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case HitToggleView:
 			cmd := m.ctrl.ToggleView()
 			m.buildsScroll = 0
+			m.focusPanel = "builds"
+			m.tall = false
+			m.preTallFocus = ""
+			m.resetPRDiffCursor()
 			m.syncLogReset()
 			return m, cmd
 		case HitSelectPR:
 			m.focusPanel = "builds"
 			cmd := m.ctrl.SelectPR(int(hb.IntVal))
-			m.diffFileIdx = 0
-			m.diffFilesScroll = 0
-			m.diffScroll = 0
-			m.diffCursorIdx = 0
-			m.diffAnchorIdx = -1
-			m.syncLogReset()
-			if m.prDiffOpen {
-				return m, tea.Batch(cmd, m.ctrl.FetchPRFiles(int(hb.IntVal)))
-			}
+			m.resetPRDiffCursor()
 			return m, cmd
-		case HitTogglePRDiff:
-			return m.togglePRDiff()
 		case HitSelectDiffFile:
 			m.focusPanel = "steps"
 			m.diffFileIdx = int(hb.IntVal)
@@ -712,27 +757,32 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case HitToggleResolveThread:
 			return m, m.toggleResolveThreadAtCursor()
 		case HitSelectPRStage:
-			cmd := m.ctrl.SelectPRStage(hb.StrVal)
-			m.syncLogReset()
-			return m, cmd
+			return m, m.ctrl.SelectPRStage(hb.StrVal)
 		case HitTogglePRStage:
-			cmd := m.ctrl.TogglePRStage()
-			m.syncLogReset()
-			return m, cmd
+			return m, m.ctrl.TogglePRStage()
 		case HitTogglePROpen:
 			m.focusPanel = "builds"
+			prev := m.ctrl.SelectedPR
 			cmd := m.ctrl.TogglePROpen()
-			m.syncLogReset()
+			if m.ctrl.SelectedPR != prev {
+				m.resetPRDiffCursor()
+			}
 			return m, cmd
 		case HitTogglePRMine:
 			m.focusPanel = "builds"
+			prev := m.ctrl.SelectedPR
 			cmd := m.ctrl.TogglePRMine()
-			m.syncLogReset()
+			if m.ctrl.SelectedPR != prev {
+				m.resetPRDiffCursor()
+			}
 			return m, cmd
 		case HitTogglePRRunning:
 			m.focusPanel = "builds"
+			prev := m.ctrl.SelectedPR
 			cmd := m.ctrl.TogglePRRunning()
-			m.syncLogReset()
+			if m.ctrl.SelectedPR != prev {
+				m.resetPRDiffCursor()
+			}
 			return m, cmd
 		case HitToggleMain:
 			m.focusPanel = "builds"
@@ -793,10 +843,7 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		case HitToggleWrap:
 			m.toggleWrap()
 		case HitToggleTall:
-			m.tall = !m.tall
-			if m.tall {
-				m.focusPanel = "log"
-			}
+			m.toggleTall()
 		case HitFollowEnd:
 			m.focusPanel = "log"
 			m.logFollow = true
@@ -879,7 +926,7 @@ func (m *Model) jumpToFailure(index int) {
 }
 
 func (m *Model) moveList(delta int) (tea.Model, tea.Cmd) {
-	if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+	if m.ctrl.View == app.ViewPRs {
 		switch m.focusPanel {
 		case "steps":
 			m.moveDiffFile(delta)
@@ -892,43 +939,18 @@ func (m *Model) moveList(delta int) (tea.Model, tea.Cmd) {
 			}
 			return m, nil
 		}
-	}
-	m.focusPanel = "builds"
-	var cmd tea.Cmd
-	if m.ctrl.View == app.ViewPRs {
-		cmd = m.ctrl.MovePR(delta)
-		m.diffFileIdx = 0
-		m.diffFilesScroll = 0
-		m.diffScroll = 0
-		m.diffCursorIdx = 0
-		m.diffAnchorIdx = -1
-		m.syncLogReset()
-		if m.prDiffOpen {
-			if p, ok := m.ctrl.SelectedPRPipeline(); ok {
-				cmd = tea.Batch(cmd, m.ctrl.FetchPRFiles(p.PR.Number))
-			}
+		m.focusPanel = "builds"
+		prev := m.ctrl.SelectedPR
+		cmd := m.ctrl.MovePR(delta)
+		if m.ctrl.SelectedPR != prev {
+			m.resetPRDiffCursor()
 		}
 		return m, cmd
 	}
-	cmd = m.ctrl.MoveBuild(delta)
+	m.focusPanel = "builds"
+	cmd := m.ctrl.MoveBuild(delta)
 	m.syncLogReset()
 	return m, cmd
-}
-
-func (m *Model) togglePRDiff() (tea.Model, tea.Cmd) {
-	m.prDiffOpen = !m.prDiffOpen
-	if m.prDiffOpen {
-		m.focusPanel = "steps"
-		m.diffFileIdx = 0
-		m.diffFilesScroll = 0
-		m.diffScroll = 0
-		m.diffCursorIdx = 0
-		m.diffAnchorIdx = -1
-		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
-			return m, m.ctrl.FetchPRFiles(p.PR.Number)
-		}
-	}
-	return m, nil
 }
 
 func (m *Model) moveDiffFile(delta int) {
@@ -1035,7 +1057,7 @@ func (m *Model) scrollDiffBy(delta int) {
 }
 
 func (m *Model) scrollContentBy(delta int) {
-	if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+	if m.ctrl.View == app.ViewPRs {
 		m.scrollDiffBy(delta)
 		return
 	}
@@ -1043,7 +1065,7 @@ func (m *Model) scrollContentBy(delta int) {
 }
 
 func (m *Model) activeViewHeight() int {
-	if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+	if m.ctrl.View == app.ViewPRs {
 		return m.lastDiffViewH
 	}
 	return m.lastLogViewH
@@ -1704,6 +1726,9 @@ func (m *Model) renderMainView(w, h int) string {
 
 	if wide {
 		buildsW := clampInt(int(float64(w)*0.25), 32, 42)
+		if m.ctrl.View == app.ViewPRs {
+			buildsW = clampInt(int(float64(w)*0.19), 26, 34)
+		}
 		buildsRect := Rect{X: 0, Y: y, W: buildsW, H: remH}
 		m.regions.BuildsRect = buildsRect
 		leftCol := renderLeft(buildsRect)
@@ -1713,7 +1738,7 @@ func (m *Model) renderMainView(w, h int) string {
 		if !hasSummary {
 			rightCol = strings.Repeat(strings.Repeat(" ", rightW)+"\n", remH-1) + strings.Repeat(" ", rightW)
 		} else if m.tall {
-			if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+			if m.ctrl.View == app.ViewPRs {
 				p, _ := m.ctrl.SelectedPRPipeline()
 				files, _ := m.ctrl.PRFiles(p.PR.Number)
 				diffRect := Rect{X: buildsW, Y: y, W: rightW, H: remH}
@@ -1724,21 +1749,18 @@ func (m *Model) renderMainView(w, h int) string {
 				m.regions.LogRect = logRect
 				rightCol, _ = m.renderLogPanel(logRect, &m.hits)
 			}
-		} else if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		} else if m.ctrl.View == app.ViewPRs {
 			p, _ := m.ctrl.SelectedPRPipeline()
 			files, _ := m.ctrl.PRFiles(p.PR.Number)
-			buildH := 6
-			if hasBuild && m.ctrl.Previous.Present {
-				buildH = 7
-			}
-			bottomH := max(6, remH-buildH)
-			buildRect := Rect{X: buildsW, Y: y, W: rightW, H: buildH}
-			m.regions.BuildRect = buildRect
-			buildView := renderSummary(buildRect)
+			prH := 5
+			bottomH := max(6, remH-prH)
+			prRect := Rect{X: buildsW, Y: y, W: rightW, H: prH}
+			m.regions.BuildRect = prRect
+			prView := renderSummary(prRect)
 
 			filesW := clampInt(int(float64(rightW)*0.29), 24, 38)
 			diffW := rightW - filesW
-			botY := y + buildH
+			botY := y + prH
 			filesRect := Rect{X: buildsW, Y: botY, W: filesW, H: bottomH}
 			diffRect := Rect{X: buildsW + filesW, Y: botY, W: diffW, H: bottomH}
 			m.regions.DiffFilesRect = filesRect
@@ -1746,7 +1768,7 @@ func (m *Model) renderMainView(w, h int) string {
 			filesView := m.renderDiffFilesPanel(filesRect, p, files, &m.hits)
 			diffView := m.renderDiffBodyPanel(diffRect, p, files, &m.hits)
 			botView := lipgloss.JoinHorizontal(lipgloss.Top, filesView, diffView)
-			rightCol = lipgloss.JoinVertical(lipgloss.Left, buildView, botView)
+			rightCol = lipgloss.JoinVertical(lipgloss.Left, prView, botView)
 		} else {
 			buildH := 6
 			if hasBuild && m.ctrl.Previous.Present {
@@ -1797,18 +1819,28 @@ func (m *Model) renderMainView(w, h int) string {
 	} else {
 		// Compact / narrow mode: build summary (unless tall) + focused pane.
 		var pane string
-		if m.tall || m.focusPanel == "log" {
-			if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
+		if m.ctrl.View == app.ViewPRs {
+			if m.tall || m.focusPanel == "log" {
 				p, _ := m.ctrl.SelectedPRPipeline()
 				files, _ := m.ctrl.PRFiles(p.PR.Number)
 				dr := Rect{X: 0, Y: y, W: w, H: remH}
 				m.regions.DiffBodyRect = dr
 				pane = m.renderDiffBodyPanel(dr, p, files, &m.hits)
+			} else if m.focusPanel == "steps" {
+				p, _ := m.ctrl.SelectedPRPipeline()
+				files, _ := m.ctrl.PRFiles(p.PR.Number)
+				fr := Rect{X: 0, Y: y, W: w, H: remH}
+				m.regions.DiffFilesRect = fr
+				pane = m.renderDiffFilesPanel(fr, p, files, &m.hits)
 			} else {
-				logRect := Rect{X: 0, Y: y, W: w, H: remH}
-				m.regions.LogRect = logRect
-				pane, _ = m.renderLogPanel(logRect, &m.hits)
+				r := Rect{X: 0, Y: y, W: w, H: remH}
+				m.regions.BuildsRect = r
+				pane = renderLeft(r)
 			}
+		} else if m.tall || m.focusPanel == "log" {
+			logRect := Rect{X: 0, Y: y, W: w, H: remH}
+			m.regions.LogRect = logRect
+			pane, _ = m.renderLogPanel(logRect, &m.hits)
 		} else {
 			switch m.focusPanel {
 			case "builds":
@@ -1837,29 +1869,13 @@ func (m *Model) renderMainView(w, h int) string {
 					)
 				}
 			case "steps":
-				if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
-					p, _ := m.ctrl.SelectedPRPipeline()
-					files, _ := m.ctrl.PRFiles(p.PR.Number)
-					fr := Rect{X: 0, Y: y, W: w, H: remH}
-					m.regions.DiffFilesRect = fr
-					pane = m.renderDiffFilesPanel(fr, p, files, &m.hits)
-				} else {
-					r := Rect{X: 0, Y: y, W: w, H: remH}
-					m.regions.StepsRect = r
-					pane = m.renderStepsPanel(r, &m.hits, m.lastReadingStep)
-				}
+				r := Rect{X: 0, Y: y, W: w, H: remH}
+				m.regions.StepsRect = r
+				pane = m.renderStepsPanel(r, &m.hits, m.lastReadingStep)
 			default:
-				if m.ctrl.View == app.ViewPRs && m.prDiffOpen {
-					p, _ := m.ctrl.SelectedPRPipeline()
-					files, _ := m.ctrl.PRFiles(p.PR.Number)
-					dr := Rect{X: 0, Y: y, W: w, H: remH}
-					m.regions.DiffBodyRect = dr
-					pane = m.renderDiffBodyPanel(dr, p, files, &m.hits)
-				} else {
-					r := Rect{X: 0, Y: y, W: w, H: remH}
-					m.regions.LogRect = r
-					pane, _ = m.renderLogPanel(r, &m.hits)
-				}
+				r := Rect{X: 0, Y: y, W: w, H: remH}
+				m.regions.LogRect = r
+				pane, _ = m.renderLogPanel(r, &m.hits)
 			}
 		}
 		rows = append(rows, pane)

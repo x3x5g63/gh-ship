@@ -177,27 +177,27 @@ type Controller struct {
 	CurrentUser    string
 	userFetched    bool
 
-	prFiles         map[int]cachedPRFiles
-	prComments      map[int][]github.PRComment
-	PRFilesLoading  bool
-	PRFilesError    string
-	PRMutating      bool
-	Rerunning       bool
-	ConflictSession *gitworktree.Session
-	ConflictBusy    bool
-	ConflictError   string
-	worktree        gitworktree.Manager
-	pendingToast    string
+	prFiles           map[int]cachedPRFiles
+	prFilesLoadingKey string
+	prComments        map[int][]github.PRComment
+	PRFilesLoading    bool
+	PRFilesError      string
+	PRMutating        bool
+	Rerunning         bool
+	ConflictSession   *gitworktree.Session
+	ConflictBusy      bool
+	ConflictError     string
+	worktree          gitworktree.Manager
+	pendingToast      string
 
 	PROpenOnly    bool
 	PRRunningOnly bool
 	PRMineOnly    bool
 
-	prExtraRuns   map[string][]github.Run
-	prShaFetched  map[string]bool
-	fetchingPRs   bool
-	prevPRMerged  map[int]bool
-	prevPostMerge map[int]string
+	prExtraRuns  map[string][]github.Run
+	prShaFetched map[string]bool
+	fetchingPRs  bool
+	prevPRMerged map[int]bool
 
 	SelectedKey   string
 	SelectedJobID int64
@@ -270,25 +270,24 @@ func NewController(client APIClient, opts Options) *Controller {
 		}
 	}
 	c := &Controller{
-		client:        client,
-		opts:          opts,
-		worktree:      wt,
-		View:          view,
-		PRStage:       github.StageChecks,
-		wantPR:        opts.PR,
-		SelectedStep:  -1,
-		StepHeadings:  make(map[int]string),
-		LineMarks:     make(map[int]LineMark),
-		jobsInFlight:  make(map[int64]bool),
-		etags:         make(map[string]github.Response),
-		jobsOfRun:     make(map[int64]keptJobs),
-		stepLogs:      make(map[int64]*stepLogCache),
-		prExtraRuns:   make(map[string][]github.Run),
-		prShaFetched:  make(map[string]bool),
-		prFiles:       make(map[int]cachedPRFiles),
-		prComments:    make(map[int][]github.PRComment),
-		prevPRMerged:  make(map[int]bool),
-		prevPostMerge: make(map[int]string),
+		client:       client,
+		opts:         opts,
+		worktree:     wt,
+		View:         view,
+		PRStage:      github.StageChecks,
+		wantPR:       opts.PR,
+		SelectedStep: -1,
+		StepHeadings: make(map[int]string),
+		LineMarks:    make(map[int]LineMark),
+		jobsInFlight: make(map[int64]bool),
+		etags:        make(map[string]github.Response),
+		jobsOfRun:    make(map[int64]keptJobs),
+		stepLogs:     make(map[int64]*stepLogCache),
+		prExtraRuns:  make(map[string][]github.Run),
+		prShaFetched: make(map[string]bool),
+		prFiles:      make(map[int]cachedPRFiles),
+		prComments:   make(map[int][]github.PRComment),
+		prevPRMerged: make(map[int]bool),
 	}
 	if opts.Repo != "" {
 		if validRepoRe.MatchString(opts.Repo) {
@@ -537,8 +536,10 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 		c.inFlight = max(0, c.inFlight-1)
 		if m.repo == c.Repo && m.branch != "" {
 			c.DefaultBranch = m.branch
-			c.rebuildJobs()
-			return c.fetchJobs(), true
+			if c.View == ViewRuns {
+				c.rebuildJobs()
+				return c.fetchJobs(), true
+			}
 		}
 		return nil, true
 
@@ -561,7 +562,7 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			}
 		}
 		c.applyRuns(m.runs)
-		return tea.Batch(c.fetchCommit(), c.fetchPRMissingRuns(), c.fetchJobs(), c.schedulePoll()), true
+		return tea.Batch(c.fetchCommit(), c.fetchPRMissingRuns(), c.fetchSelectedPRFiles(), c.fetchJobs(), c.schedulePoll()), true
 
 	case prsMsg:
 		c.inFlight = max(0, c.inFlight-1)
@@ -578,11 +579,12 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			c.MergePolicy = m.policy
 		}
 		c.applyPullRequests(m.prs)
-		return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs()), true
+		return tea.Batch(c.fetchPRMissingRuns(), c.fetchSelectedPRFiles(), c.fetchJobs()), true
 
 	case prFilesMsg:
 		c.inFlight = max(0, c.inFlight-1)
 		c.PRFilesLoading = false
+		c.prFilesLoadingKey = ""
 		if m.repo != c.Repo {
 			return nil, true
 		}
@@ -754,7 +756,7 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 		if m.login != "" {
 			c.CurrentUser = m.login
 			c.filterPRs()
-			return c.fetchJobs(), true
+			return tea.Batch(c.fetchSelectedPRFiles(), c.fetchJobs()), true
 		}
 		return nil, true
 
@@ -1038,6 +1040,9 @@ func (c *Controller) fetchRunJobs(runID int64, final bool, updatedAt string) tea
 }
 
 func (c *Controller) fetchJobs() tea.Cmd {
+	if c.View != ViewRuns {
+		return nil
+	}
 	build, ok := c.SelectedBuild()
 	if !ok {
 		return nil

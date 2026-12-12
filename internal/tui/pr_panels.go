@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"math"
 	"strings"
 	"time"
 
@@ -98,24 +97,13 @@ func (m *Model) renderPRsPanel(rect Rect, hits *[]Hitbox) string {
 		return RenderPanel("prs", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "builds", nil, body)
 	}
 
-	rowHeights := make([]int, len(c.PRPipelines))
-	totalRowsHeight := 0
+	const rowHeight = 2
+	totalRowsHeight := len(c.PRPipelines) * rowHeight
 	selStartY := 0
 	selEndY := 0
-	for i, p := range c.PRPipelines {
-		active := p.WaitingPostMerge ||
-			(p.HasChecks && github.IsActive(p.Checks.State)) ||
-			(p.HasPostMerge && github.IsActive(p.PostMerge.State))
-		h := 2
-		if active {
-			h = 3
-		}
-		rowHeights[i] = h
-		if p.PR.Number == c.SelectedPR {
-			selStartY = totalRowsHeight
-			selEndY = totalRowsHeight + h
-		}
-		totalRowsHeight += h
+	if idx := c.SelectedPRIndex(); idx >= 0 {
+		selStartY = idx * rowHeight
+		selEndY = selStartY + rowHeight
 	}
 
 	if selStartY < m.buildsScroll {
@@ -126,11 +114,8 @@ func (m *Model) renderPRsPanel(rect Rect, hits *[]Hitbox) string {
 	m.buildsScroll = clampInt(m.buildsScroll, 0, max(0, totalRowsHeight-innerH))
 
 	var allLines []string
-	for i, p := range c.PRPipelines {
+	for _, p := range c.PRPipelines {
 		current := p.PR.Number == c.SelectedPR
-		checksActive := p.HasChecks && github.IsActive(p.Checks.State)
-		postActive := p.HasPostMerge && github.IsActive(p.PostMerge.State)
-		active := p.WaitingPostMerge || checksActive || postActive
 
 		marker := " "
 		if current {
@@ -203,7 +188,12 @@ func (m *Model) renderPRsPanel(rect Rect, hits *[]Hitbox) string {
 		if p.PR.Author != "" {
 			authorSuffix = " · " + p.PR.Author
 		}
-		availBranch := max(4, innerW-lipgloss.Width(stageMini)-lipgloss.Width(authorSuffix)-5)
+		availBranch := innerW - lipgloss.Width(stageMini) - lipgloss.Width(authorSuffix) - 5
+		if availBranch < 8 && authorSuffix != "" {
+			authorSuffix = ""
+			availBranch = innerW - lipgloss.Width(stageMini) - 5
+		}
+		availBranch = max(4, availBranch)
 		branchTrunc := TruncateText(branchLabel, availBranch)
 		left2 := marker + "  " + branchStyle.Render(branchTrunc) + StyleDim.Render(authorSuffix)
 		gap2 := max(1, innerW-lipgloss.Width(left2)-lipgloss.Width(stageMini))
@@ -212,36 +202,7 @@ func (m *Model) renderPRsPanel(rect Rect, hits *[]Hitbox) string {
 		rowStartLine := len(allLines)
 		allLines = append(allLines, line1, line2)
 
-		if active {
-			var activeBuild github.Build
-			hasBuild := false
-			if postActive {
-				activeBuild = p.PostMerge
-				hasBuild = true
-			} else if checksActive {
-				activeBuild = p.Checks
-				hasBuild = true
-			}
-			barCells := max(4, innerW-4)
-			var bar string
-			if !hasBuild {
-				bar = RenderEtaBar(barCells, true, 0, 0, 0, 0, ColorAccent, m.spinner)
-			} else {
-				elapsed := max(0.0, float64(now.UnixMilli()-github.Ms(activeBuild.StartedAt))/1000.0)
-				total := activeBuild.Usual
-				if current && c.Estimate.Known {
-					total = c.Estimate.Total
-				}
-				fill := ColorAccent
-				if activeBuild.Failing {
-					fill = ColorBad
-				}
-				bar = RenderEtaBar(barCells, true, elapsed, total, 0, 0, fill, m.spinner)
-			}
-			allLines = append(allLines, marker+"  "+bar)
-		}
-
-		for l := rowStartLine; l < rowStartLine+rowHeights[i]; l++ {
+		for l := rowStartLine; l < rowStartLine+rowHeight; l++ {
 			visY := l - m.buildsScroll
 			if visY >= 0 && visY < innerH {
 				*hits = append(*hits, Hitbox{
@@ -301,27 +262,60 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	}
 
 	innerW := max(20, rect.W-2)
-	build, hasBuild := c.SelectedBuild()
 
-	var headline, basis string
+	// Row 1: PR Title + concise lifecycle / readiness headline.
+	headline := lifecycle
 	var headColor lipgloss.TerminalColor = ColorDim
-	if hasBuild {
-		headline, basis, headColor = m.headlineAndBasis()
-	} else if c.PRStage == github.StagePostMerge {
-		switch {
-		case !p.PR.Merged:
-			headline = "Awaiting merge"
-		case p.WaitingPostMerge:
-			headline = "Waiting for post-merge…"
-			headColor = ColorAccent
-		default:
-			headline = "No post-merge runs"
+	switch {
+	case p.PR.Mergeable == "CONFLICTING":
+		headline = "⚡ merge conflict"
+		headColor = ColorBad
+	case p.WaitingPostMerge:
+		headline = "Waiting for post-merge…"
+		headColor = ColorAccent
+	case p.HasPostMerge && github.IsActive(p.PostMerge.State):
+		headline = "Post-merge running"
+		headColor = ColorAccent
+		if p.PostMerge.Failing {
+			headline = "Post-merge failing"
+			headColor = ColorBad
 		}
-	} else {
-		headline = "No checks yet"
+	case p.HasPostMerge && p.PostMerge.State == "failure":
+		headline = "Post-merge failed"
+		headColor = ColorBad
+	case p.PR.Merged:
+		headline = "Merged"
+		headColor = ColorOK
+	case p.PR.State == "closed":
+		headline = "Closed"
+		headColor = ColorDim
+	case p.HasChecks && github.IsActive(p.Checks.State):
+		headline = "Checks running"
+		headColor = ColorAccent
+		if p.Checks.Failing {
+			headline = "Checks failing"
+			headColor = ColorBad
+		}
+	case p.HasChecks && p.Checks.State == "failure":
+		headline = "Checks failed"
+		headColor = ColorBad
+	case p.PR.ReviewDecision == "CHANGES_REQUESTED":
+		headline = "Changes requested"
+		headColor = ColorBad
+	case p.PR.IsBehind():
+		headline = "Behind " + p.PR.BaseRef
+		headColor = ColorWarn
+	case p.HasChecks && p.Checks.State == "success" && p.PR.ReviewDecision == "APPROVED":
+		headline = "Ready to merge"
+		headColor = ColorOK
+	case p.HasChecks && p.Checks.State == "success":
+		headline = "Checks passed"
+		headColor = ColorOK
+	case p.PR.Draft:
+		headline = "Draft"
+		headColor = ColorDim
 	}
 
-	// Row 1: PR Title + Headline
 	headStyled := lipgloss.NewStyle().Foreground(headColor).Bold(true).Render(headline)
 	headW := lipgloss.Width(headStyled)
 	titleMax := max(8, innerW-headW-8)
@@ -329,7 +323,7 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	gap1 := max(1, innerW-lipgloss.Width(titleStr)-headW)
 	row1 := titleStr + strings.Repeat(" ", gap1) + headStyled
 
-	// Row 2: Two-stage clickable switcher bar
+	// Row 2: Two-stage clickable switcher bar + stage/runs navigation buttons.
 	checksSel := c.PRStage == github.StageChecks
 	postSel := c.PRStage == github.StagePostMerge
 
@@ -347,30 +341,7 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 	pSummary := m.stageSummaryBadge(p.HasPostMerge, p.PostMerge, p.WaitingPostMerge, !p.PR.Merged)
 	cPill := formatPill("PR Checks", cSummary, checksSel)
 	pPill := formatPill("Post-Merge", pSummary, postSel)
-	arrow := StyleDim.Render("  →  ")
-
-	type prActionBtn struct {
-		text   string
-		action HitAction
-	}
-	var rightBtns []prActionBtn
-	rightBtns = append(rightBtns, prActionBtn{RenderKeycap("t", "stage", false), HitTogglePRStage})
-	diffLbl := "diff"
-	if p.PR.ChangedFiles > 0 {
-		diffLbl = fmt.Sprintf("diff(%d)", p.PR.ChangedFiles)
-	}
-	rightBtns = append(rightBtns, prActionBtn{RenderToggle("d", diffLbl, m.prDiffOpen, true), HitTogglePRDiff})
-	if p.PR.State == "open" && !p.PR.Merged {
-		if p.PR.Mergeable == "CONFLICTING" {
-			rightBtns = append(rightBtns, prActionBtn{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
-		} else if p.PR.IsBehind() {
-			rightBtns = append(rightBtns, prActionBtn{RenderKeycap("U", "update", false), HitOpenUpdateBranchModal})
-		}
-		rightBtns = append(rightBtns,
-			prActionBtn{RenderKeycap("A", "review", false), HitOpenReviewModal},
-			prActionBtn{RenderKeycap("M", "merge", p.PR.Mergeable != "CONFLICTING"), HitOpenMergeModal},
-		)
-	}
+	arrow := StyleDim.Render(" → ")
 
 	stageY := rect.Y + 2
 	cx := rect.X + 1
@@ -382,53 +353,67 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 		Hitbox{Rect: Rect{X: px, Y: stageY, W: pw, H: 1}, Action: HitSelectPRStage, StrVal: github.StagePostMerge},
 	)
 
-	leftRow2 := cPill + arrow + pPill
-	if scope, ok := c.CurrentRerunScope(); ok && scope.CanRerunFailed() {
-		rerunBtn := prActionBtn{RenderKeycap("R", "rerun", false), HitOpenRerunModal}
-		extraW := lipgloss.Width(rerunBtn.text) + 1
-		curW := 0
-		for i, b := range rightBtns {
-			if i > 0 {
-				curW++
+	type prActionBtn struct {
+		text   string
+		action HitAction
+	}
+	renderBtnRow := func(left string, y int, btns []prActionBtn) string {
+		var selected []prActionBtn
+		btnsW := 0
+		for _, b := range btns {
+			w := lipgloss.Width(b.text)
+			extra := w
+			if len(selected) > 0 {
+				extra++
 			}
-			curW += lipgloss.Width(b.text)
+			if lipgloss.Width(left)+btnsW+extra+2 > innerW {
+				continue
+			}
+			selected = append(selected, b)
+			btnsW += extra
 		}
-		if lipgloss.Width(leftRow2)+curW+extraW+2 <= innerW {
-			rightBtns = append(rightBtns, rerunBtn)
+		if len(selected) == 0 {
+			return left
 		}
-	}
-	var btnsStr string
-	btnsW := 0
-	for i, b := range rightBtns {
-		w := lipgloss.Width(b.text)
-		if i > 0 {
-			btnsW++
-		}
-		btnsW += w
-	}
-	if lipgloss.Width(leftRow2)+btnsW+2 <= innerW {
-		gap2 := innerW - lipgloss.Width(leftRow2) - btnsW
-		bx := rect.X + 1 + lipgloss.Width(leftRow2) + gap2
+		gap := max(1, innerW-lipgloss.Width(left)-btnsW)
+		bx := rect.X + 1 + lipgloss.Width(left) + gap
 		var sb strings.Builder
-		for i, b := range rightBtns {
+		for i, b := range selected {
 			if i > 0 {
 				sb.WriteByte(' ')
 				bx++
 			}
 			w := lipgloss.Width(b.text)
-			*hits = append(*hits, Hitbox{Rect: Rect{X: bx, Y: stageY, W: w, H: 1}, Action: b.action})
+			*hits = append(*hits, Hitbox{Rect: Rect{X: bx, Y: y, W: w, H: 1}, Action: b.action})
 			sb.WriteString(b.text)
 			bx += w
 		}
-		btnsStr = strings.Repeat(" ", gap2) + sb.String()
+		return left + strings.Repeat(" ", gap) + sb.String()
 	}
-	row2 := leftRow2 + btnsStr
 
-	lines := []string{row1, row2}
+	leftRow2 := cPill + arrow + pPill
+	row2Btns := []prActionBtn{
+		{RenderKeycap("t", "stage", false), HitTogglePRStage},
+		{RenderKeycap("v", "runs", true), HitToggleView},
+	}
+	if scope, ok := c.CurrentRerunScope(); ok && scope.CanRerunFailed() {
+		row2Btns = append(row2Btns, prActionBtn{RenderKeycap("R", "rerun", false), HitOpenRerunModal})
+	}
+	row2 := renderBtnRow(leftRow2, stageY, row2Btns)
+
+	// Row 3: Active stage status detail + PR workflow actions.
+	build, hasBuild := c.SelectedBuild()
+	var detail string
 	if hasBuild {
-		lines = append(lines, m.renderBuildMetricsRows(rect, build, basis, len(lines), true, hits)...)
+		wfNoun := "workflow"
+		if len(build.Runs) != 1 {
+			wfNoun = "workflows"
+		}
+		detail = fmt.Sprintf("%d %s on %s (%s) · %s", len(build.Runs), wfNoun, build.Branch, build.SHA, build.State)
+		if len(build.Workflows) > 0 {
+			detail = fmt.Sprintf("%s (%s) · %s", strings.Join(build.Workflows, ", "), build.SHA, build.State)
+		}
 	} else {
-		var msg string
 		shortMerge := p.PR.MergeCommitSHA
 		if len(shortMerge) > 7 {
 			shortMerge = shortMerge[:7]
@@ -440,21 +425,48 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 		if c.PRStage == github.StagePostMerge {
 			switch {
 			case !p.PR.Merged:
-				msg = fmt.Sprintf("PR #%d is still %s — merge it to track post-merge pipelines on %s.", p.PR.Number, lifecycle, p.PR.BaseRef)
+				detail = fmt.Sprintf("PR #%d is %s — merge to track post-merge on %s", p.PR.Number, lifecycle, p.PR.BaseRef)
 			case p.WaitingPostMerge:
-				msg = fmt.Sprintf("Waiting for GitHub to dispatch post-merge workflows on %s (%s)…", p.PR.BaseRef, shortMerge)
+				detail = fmt.Sprintf("waiting for post-merge workflows on %s (%s)…", p.PR.BaseRef, shortMerge)
 			default:
-				msg = fmt.Sprintf("No post-merge workflows were triggered on %s (%s).", p.PR.BaseRef, shortMerge)
+				detail = fmt.Sprintf("no post-merge workflows on %s (%s)", p.PR.BaseRef, shortMerge)
 			}
 		} else {
-			msg = fmt.Sprintf("No GitHub Actions runs found for head commit %s.", shortHead)
+			detail = fmt.Sprintf("no actions runs found for head %s", shortHead)
 		}
-		lines = append(lines, "  "+StyleDim.Render(TruncateText(msg, innerW-2)))
-		if p.PR.Merged && p.PR.MergedAt != "" {
-			lines = append(lines, "  "+StyleDim.Render("merged "+FormatAgo(p.PR.MergedAt, time.Now())+" into "+p.PR.BaseRef+" · [o] open PR on github"))
+		if p.PR.Merged && p.PR.MergedAt != "" && !p.WaitingPostMerge {
+			detail = "merged " + FormatAgo(p.PR.MergedAt, time.Now()) + " into " + p.PR.BaseRef
 		}
 	}
 
-	_ = math.Abs
+	var row3Btns []prActionBtn
+	if p.PR.State == "open" && !p.PR.Merged {
+		reviewLbl := "review"
+		if drafts := m.draftComments[p.PR.Number]; len(drafts) > 0 {
+			reviewLbl = fmt.Sprintf("review(%d)", len(drafts))
+		}
+		if p.PR.Mergeable == "CONFLICTING" {
+			row3Btns = append(row3Btns, prActionBtn{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
+		} else if p.PR.IsBehind() {
+			row3Btns = append(row3Btns, prActionBtn{RenderKeycap("U", "update", false), HitOpenUpdateBranchModal})
+		}
+		row3Btns = append(row3Btns,
+			prActionBtn{RenderKeycap("A", reviewLbl, false), HitOpenReviewModal},
+			prActionBtn{RenderKeycap("M", "merge", p.PR.Mergeable != "CONFLICTING"), HitOpenMergeModal},
+		)
+	}
+
+	btnsTotalW := 0
+	for i, b := range row3Btns {
+		if i > 0 {
+			btnsTotalW++
+		}
+		btnsTotalW += lipgloss.Width(b.text)
+	}
+	detailMax := max(8, innerW-btnsTotalW-4)
+	leftRow3 := "  " + StyleDim.Render(TruncateText(detail, detailMax))
+	row3 := renderBtnRow(leftRow3, rect.Y+3, row3Btns)
+
+	lines := []string{row1, row2, row3}
 	return RenderPanel("pr", note, corner, cornerColor, rect.W, rect.H, false, nil, strings.Join(lines, "\n"))
 }

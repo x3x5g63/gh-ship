@@ -5,8 +5,7 @@
 基于 Go [Bubble Tea](https://github.com/charmbracelet/bubbletea) + [Lip Gloss](https://github.com/charmbracelet/lipgloss) 构建的终端 GitHub PR 与 CI/CD
 一站式交付工作台（TUI）。
 
-在终端中以 `btop` / `lazygit` 风格的 5 面板界面，覆盖 **PR 全生命周期追踪（Merge 前 Checks 与 Merge 后 Post-Merge 部署）、PR Diff
-审查与单/多行行内评论、审批合并、隔离 Worktree 交互式解冲突、工作流重跑，以及 Commit 级 `runs` 聚合监控、耗时预测与失败日志提取**。
+在终端中以 `btop` / `lazygit` 风格的多面板界面，清晰拆分 **PR 全周期交付视图（`prs`：PR 就绪度与 `PR Checks` / `Post-Merge` 阶段追踪、常驻 Overview & Diff 审查与单/多行行内评论、审批、更新分支、隔离 Worktree 解冲突、安全合并与工作流重跑）** 与 **统一 CI 监控视图（`runs`：Commit 级聚合、分支图谱、关联 `#PR` 标签、耗时预测、前序主分支对比、Jobs 时间轴、增量日志与多框架失败提取）**。
 
 |                   `prs` 视图（PR 生命周期 & 审查交付）                   |                  `runs` 视图（Commit 聚合 & 日志时间轴）                  |
 | :----------------------------------------------------------------------: | :-----------------------------------------------------------------------: |
@@ -14,20 +13,16 @@
 
 ## 特性
 
-- **PR 全生命周期与 Merge 后流水线追踪（默认 `prs` 视图）**：
-  - 左侧按 PR 列表组织，通过单次 GraphQL 查询感知冲突（`⚡`）、审批状态（`✓r` / `!r`）与跨 Fork 权限，右侧区分 **PR Checks**（合并前 `head_sha` 检查）与
-    **Post-Merge**（`merge_commit_sha` 触发的默认分支部署及 `pull_request(closed)` 清理流水线）。
-  - 选中的 PR 从 `open` 变为 `merged` 时自动交接到 **Post-Merge** 阶段，提供 20 秒派发等待窗并在完成后发送桌面通知；按 `[t]` 或点击阶段胶囊随时切换阶段，按
-    `[v]` 切换至 `runs` 视图。
-- **PR Diff 审查与行级/多行行内评论（`[d]` / `[i]` / `[V]` / `[x]`）**：
-  - 按 `[d]` 进入 PR 详情与变更文件 Diff 视图（左侧为 Overview 与文件变更树，右侧渲染带行号的 Unified Diff 及已有评审评论 `💬` / `✓ [resolved]`）。
-  - 聚焦 `files` 面板可用 `j`/`k`/`↑`/`↓` 选文件，按 `→`/`l`/`Enter`（或点击右侧）进入 `diff` 面板逐行移动代码光标；按 `V` 框选多行范围，按 `i` 打开行内评论弹窗（支持 `Tab` 切换立即发送或暂存 Review 草稿），光标停在已有评论行时按 `x` 可通过 GraphQL 一键 **Resolve / Unresolve**。
-- **PR 审批、安全合并与工作流重跑（`[A]` / `[M]` / `[R]`）**：
+- **PR 全生命周期、Diff 审查与交付（默认 `prs` 视图）**：
+  - 左侧以精简 2 行 PR 卡片组织，通过 GraphQL 感知冲突（`⚡`）、落后主分支（`⇣`）、审批状态（`✓r` / `!r`）与跨 Fork 权限；右上 `pr` 摘要区分 **PR Checks**（合并前 `head_sha` 检查）与 **Post-Merge**（`merge_commit_sha` 触发的默认分支部署及 `pull_request(closed)` 清理流水线）。
+  - 选中的 PR 从 `open` 变为 `merged` 时自动交接到 **Post-Merge** 阶段；按 `[t]`（或点击阶段胶囊）随时切换阶段，按 `[v]`（或点击 `[v] runs`）直接跳转到 `runs` 视图并定位到对应阶段的 Commit 运行记录。
+  - 右下常驻 **PR 概览与变更文件 Diff 面板（`files` + `diff`）**，选中 PR 后默认先看 `overview · description`，可用 `n`/`p` 或 `j`/`k` 切换文件并逐行移动代码光标，按 `V` 框选多行、按 `i` 添加行内评论（立即发送或暂存 Review 草稿），按 `x` 一键 **Resolve / Unresolve** 评审线程。
+- **PR 审批、更新分支、安全合并与工作流重跑（`[A]` / `[U]` / `[M]` / `[R]`）**：
   - `[A]` 提交 PR 审批（Approve / Request Changes / Comment），自动附带已暂存的草稿行内评论。
+  - `[U]` 当 PR 落后目标分支时一键同步更新分支（若目标分支 CI 失败会给出风险提示并二次确认）。
   - `[M]` 动态读取仓库允许的合并策略（`squash` / `merge` / `rebase`），展示检查与冲突就绪度并要求二次确认。
-  - `[R]` 打开工作流重跑确认弹窗（同时支持 `prs` 与 `runs` 视图），支持 **`Rerun failed jobs`** 与
-    **`Rerun all jobs`**（优先聚焦失败/取消的工作流以免误重跑已通过的部署流），触发后自动清理旧缓存并立即追踪新运行状态。
-  - 所有远程写操作（Review、Merge、Push、Rerun）均强制弹出二次确认框。
+  - `[R]` 打开工作流重跑确认弹窗（同时支持 `prs` 与 `runs` 视图），支持 **`Rerun failed jobs`** 与 **`Rerun all jobs`**（优先聚焦失败/取消的工作流以免误重跑已通过的部署流），触发后自动清理旧缓存并立即追踪新运行状态。
+  - 所有远程写操作（Review、Update、Merge、Push、Rerun）均强制弹出二次确认框。
 - **隔离 Worktree 交互式解冲突（`[X]`）**：
   - 在 `/tmp` 创建与主工作区完全隔离的临时 `git worktree`，默认拉取并执行 `git merge origin/<base>`（弹窗可选 `git rebase origin/<base>` +
     `--force-with-lease`），绝不污染当前工作区分支。
@@ -35,9 +30,8 @@
     `$VISUAL`/`$EDITOR` 手动编辑，返回后自动重扫冲突标记；按 `s` 暂存已解决文件。
   - 若为跨 Fork PR，自动识别目标仓库及 `maintainer_can_modify` 权限并给出提示；全部解决后按 `P` 进入推送二次确认，推送后由 GitHub 自动触发新一轮
     CI，退出或取消时自动清理临时 worktree。
-- **Commit 级构建聚合与分支图谱（`runs` 视图）**：
-  - 将同一 Commit 触发的 `push`、`pull_request`、`pull_request_target`、`workflow_dispatch`、`merge_group` 工作流聚合为一条运行记录（`schedule`
-    等其他触发源独立展示）。
+- **统一 CI 监控、Commit 级构建聚合与分支图谱（`runs` 视图）**：
+  - 将同一 Commit 触发的 `push`、`pull_request`、`pull_request_target`、`workflow_dispatch`、`merge_group` 工作流聚合为一条运行记录（`schedule` 等其他触发源独立展示），并自动匹配关联 PR 在摘要栏展示 `#PR` 阶段徽章（支持按 `[v]` 或点击直接跳回对应 PR）。
   - 左侧以 `git log --graph` 风格区分默认分支与特性分支，支持 `[m]` 默认分支、`[f]` `current branch`、`[a]` 运行中、`[s]` 已跳过筛选。
 - **耗时预测、历史 Sparkline 与前序主分支对比**：
   - 基于最近同类成功构建的 Job 耗时与隐式依赖关系进行三分位（Q25 / Median / Q75）前向推演，展示预计剩余时间、区间进度条与可点击的历史耗时
@@ -110,40 +104,40 @@ gh-ship --version                      # 打印版本号并退出
 
 界面上的 `[key]` 标签与列表行均支持鼠标点击与滚轮操作，键盘采用全局无模式快捷键：
 
-| 按键                                       | 功能                                                                                                        |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------- |
-| `j` / `↓`, `k` / `↑`                       | 下一个 / 上一个 PR（或 Run）；Diff 模式下按聚焦面板选择文件或移动代码行光标；`z` 全屏模式下滚动日志         |
-| `l` / `→` / `Tab`, `h` / `←` / `Shift+Tab` | 下一个 / 上一个 Job；Diff 模式下在 `prs` / `files` / `diff` 面板间切换聚焦                                  |
-| `t`                                        | 在 `PR Checks` 与 `Post-Merge` 两阶段间切换                                                                 |
-| `d`                                        | 切换 PR 描述与变更文件 Diff 视图                                                                            |
-| `i` / `V`                                  | Diff 模式下为当前光标行（或 `V` 框选的多行范围）添加行内评论（立即发送或暂存进 Review 草稿）                |
-| `x`                                        | Diff 模式下切换当前光标所在评审评论的 Resolve / Unresolve 状态（GraphQL）                                 |
-| `A`                                        | 打开 PR 审批弹窗（Approve / Request Changes / Comment，附带草稿行内评论）                                   |
-| `R`                                        | 打开工作流重跑确认弹窗（支持 Rerun failed jobs / Rerun all jobs，兼容 `prs` 与 `runs` 视图）                |
-| `X`                                        | 打开隔离 Worktree 交互式解冲突弹窗（Merge/Rebase、`1`/`o` `2`/`t` `3`/`b`、`e` 调 `$EDITOR`、`P` 确认推送） |
-| `M`                                        | 打开 PR 合并弹窗（动态匹配仓库支持的 `squash` / `merge` / `rebase` 二次确认）                               |
-| `v`                                        | 切换 `prs` / `runs` 视图                                                                                    |
-| `n` / `p`                                  | 跳转到下一个 / 上一个 Step 日志结尾；Diff 模式下切换下一个 / 上一个文件                                     |
-| `e` / `E`                                  | 跳转到下一个 / 上一个失败位置                                                                               |
-| `c`                                        | 复制当前 Job（或 Run / PR）链接                                                                             |
-| `y`                                        | 复制失败摘要、链接及日志片段（适合贴给 Coding Agent）                                                       |
-| `C`                                        | 复制完整日志                                                                                                |
-| `o` / `Enter`                              | 在浏览器中打开 GitHub 页面（Diff 模式下聚焦 `files` 时按 `Enter` 进入右侧 `diff` 面板）                     |
-| `b` / `B`                                  | 跳转到前序默认分支构建 / 返回原构建                                                                         |
-| `z`                                        | 切换全屏日志（Tall log）                                                                                    |
-| `w`                                        | 切换日志自动换行（默认开启）                                                                                |
-| `m`                                        | `prs` 视图：仅 open / 追踪中；`runs` 视图：仅默认分支                                                       |
-| `f`                                        | `prs` 视图：仅我创建的（`@me`）；`runs` 视图：仅当前分支（`current branch`）                                |
-| `a`                                        | `prs` 视图：仅活跃追踪中；`runs` 视图：仅运行中                                                             |
-| `s`                                        | `runs` 视图：显示或隐藏全跳过的运行                                                                         |
-| `PgUp` / `PgDn`, `Ctrl+U` / `Ctrl+D`       | 上下滚动日志 / Diff                                                                                         |
-| `Home` / `End`                             | 回到日志 / Diff 顶部，或跟随日志末尾                                                                        |
-| `Space` / `r` / `Ctrl+R`                   | 立即刷新                                                                                                    |
-| `g`                                        | 打开仓库切换与搜索浮层                                                                                      |
-| `1`–`4`                                    | 窄屏模式下切换聚焦面板（prs / runs、jobs、steps、log）                                                      |
-| `Esc`                                      | 关闭浮层、取消多行 Diff 选区、退出 Diff 或全屏日志                                                          |
-| `?`                                        | 打开 / 关闭快捷键帮助                                                                                       |
-| `q`                                        | 退出（自动清理活动中的临时冲突 worktree）                                                                   |
+| 按键                                       | 功能                                                                                                             |
+| ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
+| `j` / `↓`, `k` / `↑`                       | 下一个 / 上一个 PR（或 Run）；在 `files` / `diff` 面板选文件或移动代码行光标；全屏 `z` 模式下滚动内容         |
+| `l` / `→` / `Tab`, `h` / `←` / `Shift+Tab` | `prs` 视图：在 `prs` / `files` / `diff` 面板间切换聚焦；`runs` 视图：下一个 / 上一个 Job                         |
+| `t`                                        | `prs` 视图：在 `PR Checks` 与 `Post-Merge` 两阶段间切换                                                          |
+| `i` / `V`                                  | `prs` 视图：为当前光标行（或 `V` 框选的多行范围）添加行内评论（立即发送或暂存进 Review 草稿）                    |
+| `x`                                        | `prs` 视图：切换当前光标所在评审评论的 Resolve / Unresolve 状态（GraphQL）                                       |
+| `A`                                        | `prs` 视图：打开 PR 审批弹窗（Approve / Request Changes / Comment，附带草稿行内评论）                            |
+| `U`                                        | `prs` 视图：同步更新落后于目标分支的 PR 分支                                                                     |
+| `X`                                        | `prs` 视图：打开隔离 Worktree 交互式解冲突弹窗（`1`/`o` `2`/`t` `3`/`b`、`e` 调 `$EDITOR`、`P` 确认推送）        |
+| `M`                                        | `prs` 视图：打开 PR 合并弹窗（动态匹配仓库支持的 `squash` / `merge` / `rebase` 二次确认）                        |
+| `R`                                        | 打开工作流重跑确认弹窗（支持 Rerun failed jobs / Rerun all jobs，兼容 `prs` 与 `runs` 视图）                     |
+| `v`                                        | 在 `prs` 与 `runs` 视图间联动跳转（自动定位对应阶段的 Commit Run 或关联的 PR）                                   |
+| `n` / `p`                                  | `prs` 视图：切换下一个 / 上一个变更文件（及 Overview）；`runs` 视图：跳转到下一个 / 上一个 Step 日志结尾        |
+| `e` / `E`                                  | `runs` 视图：跳转到下一个 / 上一个失败位置                                                                       |
+| `c`                                        | 复制链接（`prs` 视图复制 PR 链接；`runs` 视图复制当前 Job / Run 链接）                                           |
+| `y`                                        | `runs` 视图：复制失败摘要、链接及日志片段（适合贴给 Coding Agent）                                               |
+| `C`                                        | `runs` 视图：复制完整日志                                                                                        |
+| `o` / `Enter`                              | 在浏览器中打开 GitHub 页面（`prs` 视图聚焦 `files` 时按 `Enter` 进入右侧 `diff` 面板）                           |
+| `b` / `B`                                  | `runs` 视图：跳转到前序默认分支构建 / 返回原构建                                                                 |
+| `z`                                        | 切换全屏 Diff（`prs` 视图）或全屏日志（`runs` 视图）                                                             |
+| `w`                                        | `runs` 视图：切换日志自动换行（默认开启）                                                                        |
+| `m`                                        | `prs` 视图：仅 open / 追踪中；`runs` 视图：仅默认分支                                                            |
+| `f`                                        | `prs` 视图：仅我创建的（`@me`）；`runs` 视图：仅当前分支（`current branch`）                                     |
+| `a`                                        | `prs` 视图：仅活跃追踪中；`runs` 视图：仅运行中                                                                  |
+| `s`                                        | `runs` 视图：显示或隐藏全跳过的运行                                                                              |
+| `PgUp` / `PgDn`, `Ctrl+U` / `Ctrl+D`       | 上下滚动 Diff / 日志                                                                                             |
+| `Home` / `End`                             | 回到 Diff / 日志顶部，或滚到底部 / 跟随日志末尾                                                                  |
+| `Space` / `r` / `Ctrl+R`                   | 立即刷新                                                                                                         |
+| `g`                                        | 打开仓库切换与搜索浮层                                                                                           |
+| `1`–`4`                                    | 窄屏模式下切换聚焦面板（`prs`：`1 prs` `2 files` `3 diff`；`runs`：`1 runs` `2 jobs` `3 steps` `4 log`）        |
+| `Esc`                                      | 关闭浮层、取消多行 Diff 选区或退出全屏模式                                                                       |
+| `?`                                        | 打开 / 关闭快捷键帮助                                                                                            |
+| `q`                                        | 退出（自动清理活动中的临时冲突 worktree）                                                                        |
 
 ## 目录结构
 

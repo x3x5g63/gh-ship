@@ -50,29 +50,46 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	// Default view is PRs with two-stage switcher.
+	// Default view is PRs with two-stage switcher and always-on Overview/Files/Diff (no jobs/steps/log monitoring).
 	prView := m.View()
-	for _, want := range []string{"gh-ship", "acme/storefront", "prs", "PR Checks", "Post-Merge", "jobs", "steps", "log"} {
+	for _, want := range []string{"gh-ship", "acme/storefront", "prs", "PR Checks", "Post-Merge", "files", "diff", "Apple Pay express checkout"} {
 		if !strings.Contains(prView, want) {
-			t.Fatalf("default PR view missing %q", want)
+			t.Fatalf("default PR view missing %q:\n%s", want, prView)
+		}
+	}
+	for _, unwanted := range []string{"earlier builds", "before, main"} {
+		if strings.Contains(prView, unwanted) {
+			t.Fatalf("default PR view should not contain monitoring metric %q:\n%s", unwanted, prView)
 		}
 	}
 
-	// Open Diff view via 'd', navigate files, open Review ('A') & Merge ('M') modals.
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	drainModelCmds(t, m, cmd)
+	// Navigate files via 'n' and back to Overview via 'p', open Review ('A') & Merge ('M') modals.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 	diffView := m.View()
-	if !m.prDiffOpen || !strings.Contains(diffView, "apple_pay_controller.js") || !strings.Contains(diffView, "files") {
-		t.Fatalf("expected PR diff view with changed files:\n%s", diffView)
+	if m.diffFileIdx != 0 || !strings.Contains(diffView, "apple_pay_controller.js") {
+		t.Fatalf("expected file 0 diff on 'n', got idx=%d:\n%s", m.diffFileIdx, diffView)
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	overviewView := m.View()
-	if !strings.Contains(overviewView, "Apple Pay express checkout") {
-		t.Fatalf("expected PR overview description on 'p':\n%s", overviewView)
+	if m.diffFileIdx != -1 || !strings.Contains(overviewView, "Apple Pay express checkout") {
+		t.Fatalf("expected PR overview description on 'p', got idx=%d:\n%s", m.diffFileIdx, overviewView)
 	}
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	if m.prDiffOpen {
-		t.Fatal("expected 'd' to toggle diff view closed")
+
+	// Tall diff mode via 'z' in PRs view.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
+	if !m.tall || !strings.Contains(m.View(), "show pr") {
+		t.Fatalf("expected tall diff mode with 'show pr' button on 'z'")
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+	if m.tall {
+		t.Fatal("expected Esc to exit tall diff mode")
+	}
+
+	// Monitoring-only shortcuts (w, b, e, y, C) should not mutate state in PRs view.
+	origWrap := m.wrap
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'w'}})
+	if m.wrap != origWrap {
+		t.Fatal("expected 'w' not to toggle log wrap in prs view")
 	}
 
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'A'}})
@@ -89,8 +106,17 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Move to PR #14 (merged) via 'j', verify Post-Merge stage active and [t] switches to PR Checks.
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+	// Narrow terminal in PRs view shows 3 compact tabs ([1] prs, [2] files, [3] diff).
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 78, Height: 22})
+	narrowPR := m.View()
+	if !strings.Contains(narrowPR, "[1]") || !strings.Contains(narrowPR, "[2]") || !strings.Contains(narrowPR, "[3]") || strings.Contains(narrowPR, "[4]") {
+		t.Fatalf("expected 3 compact tabs in narrow prs mode:\n%s", narrowPR)
+	}
+	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
+
+	// Return focus to PRs list via 'h', move to PR #14 (merged) via 'j', verify Post-Merge stage active and [t] switches to PR Checks.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'h'}})
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	if ctrl.SelectedPR != 14 || ctrl.PRStage != github.StagePostMerge {
 		t.Fatalf("expected PR #14 Post-Merge after j, got #%d stage=%s", ctrl.SelectedPR, ctrl.PRStage)
@@ -101,20 +127,23 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 		t.Fatalf("expected PR Checks after 't', got %s", ctrl.PRStage)
 	}
 
-	// Switch to Runs view via 'v' and move to failed run.
+	// Switch to Runs view via 'v' from PR #14 Checks: auto-focuses PR #14 commit and shows linked PR badge.
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'v'}})
 	drainModelCmds(t, m, cmd)
 	wideView := m.View()
-	if !strings.Contains(wideView, "runs") || !strings.Contains(wideView, "run") {
-		t.Fatalf("runs view missing expected panels:\n%s", wideView)
+	if !strings.Contains(wideView, "runs") || !strings.Contains(wideView, "run") || !strings.Contains(wideView, "PR #14 checks") {
+		t.Fatalf("runs view missing expected panels or linked PR badge:\n%s", wideView)
 	}
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	drainModelCmds(t, m, cmd)
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
-	drainModelCmds(t, m, cmd)
+	for range len(ctrl.Builds) {
+		if b, ok := ctrl.SelectedBuild(); ok && b.State == "failure" {
+			break
+		}
+		_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
+		drainModelCmds(t, m, cmd)
+	}
 	failView := m.View()
 	if !strings.Contains(failView, "2 failures") {
-		t.Fatalf("expected failure summary in view after j:\n%s", failView)
+		t.Fatalf("expected failure summary in runs view:\n%s", failView)
 	}
 
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
@@ -133,16 +162,16 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'?'}})
 	helpView := m.View()
-	if !m.helpVisible || !strings.Contains(helpView, "switch pr checks") || !strings.Contains(helpView, "gh-ship") {
+	if !m.helpVisible || !strings.Contains(helpView, "checks / post-merge") || !strings.Contains(helpView, "gh-ship") {
 		t.Fatal("expected help modal composited over background TUI on '?'")
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Narrow terminal adapts cleanly without crashing.
+	// Narrow terminal in Runs view shows 4 compact tabs ([1]..[4]).
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 78, Height: 22})
 	narrowView := m.View()
 	if !strings.Contains(narrowView, "[1]") || !strings.Contains(narrowView, "[4]") {
-		t.Fatalf("expected compact panel tabs in narrow mode:\n%s", narrowView)
+		t.Fatalf("expected compact panel tabs in narrow runs mode:\n%s", narrowView)
 	}
 
 	// Repo menu filter & selection preserves dimmed background TUI.
@@ -168,11 +197,17 @@ func TestDiffNavigationAndInlineComments(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, ctrl.Init())
 
-	// Enter Diff view on PR #15: focuses 'files' panel ("steps") with file 0 selected.
-	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	drainModelCmds(t, m, cmd)
-	if !m.prDiffOpen || m.focusPanel != "steps" || m.diffFileIdx != 0 {
-		t.Fatalf("expected diff view focused on files (idx=0), got open=%v focus=%q idx=%d", m.prDiffOpen, m.focusPanel, m.diffFileIdx)
+	// Default PRs view starts with Overview (-1); press Right to focus 'files' ("steps") and Down to select file 0.
+	if m.diffFileIdx != -1 {
+		t.Fatalf("expected initial diffFileIdx=-1 (overview), got %d", m.diffFileIdx)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
+	if m.focusPanel != "steps" {
+		t.Fatalf("expected Right from prs list to focus files (steps), got %q", m.focusPanel)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
+	if m.diffFileIdx != 0 || ctrl.SelectedPR != 15 {
+		t.Fatalf("expected Down in files panel to move diffFileIdx to 0 on PR #15, got idx=%d pr=#%d", m.diffFileIdx, ctrl.SelectedPR)
 	}
 
 	// Arrow Down / j selects next file in 'files' panel without changing SelectedPR.
@@ -222,7 +257,7 @@ func TestDiffNavigationAndInlineComments(t *testing.T) {
 	if !strings.Contains(reviewView, "1 inline comment(s) attached") {
 		t.Fatalf("expected inline comment badge in review modal:\n%s", reviewView)
 	}
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	drainModelCmds(t, m, cmd)
 	if len(m.draftComments[15]) != 0 {
 		t.Fatalf("expected drafts cleared after submit, got %d", len(m.draftComments[15]))
@@ -298,11 +333,25 @@ func TestRerunModalInPRsAndRunsViews(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	// In PRs view, select failing PR #13 and open [R] rerun confirmation modal.
+	// In PRs view, select failing PR #13: verify narrower prs column and [t]/[v]/[R] on one line, then open [R] modal.
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
+	pr13View := m.View()
+	if m.regions.BuildsRect.W > 34 {
+		t.Fatalf("expected narrower prs column width <= 34, got %d", m.regions.BuildsRect.W)
+	}
+	foundSameLine := false
+	for _, line := range strings.Split(pr13View, "\n") {
+		if strings.Contains(line, "PR Checks") && strings.Contains(line, "stage") && strings.Contains(line, "runs") && strings.Contains(line, "rerun") {
+			foundSameLine = true
+			break
+		}
+	}
+	if !foundSameLine {
+		t.Fatalf("expected [t] stage, [v] runs, and [R] rerun on the same row:\n%s", pr13View)
+	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
 	rerunView := m.View()
 	if !m.rerunModalOpen || !strings.Contains(rerunView, "rerun #13") || !strings.Contains(rerunView, "Rerun failed jobs") || !strings.Contains(rerunView, "Rerun all jobs") {
@@ -368,13 +417,12 @@ func TestDiffResolveAndUnresolveThread(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	// Select PR #13 (has pre-seeded inline comment L14-16 on order_total.rb) and open Diff view.
+	// Select PR #13 (has pre-seeded inline comment L14-16 on order_total.rb) and jump to file 0 via 'n'.
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
-	drainModelCmds(t, m, cmd)
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
 
 	// Move cursor into diff panel and down to line 14..16 where the thread sits.
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})

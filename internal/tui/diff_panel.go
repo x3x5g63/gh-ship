@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
-	"github.com/charmbracelet/x/ansi"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
@@ -199,10 +198,6 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 		text   string
 		action HitAction
 	}
-	actionItems = append(actionItems, struct {
-		text   string
-		action HitAction
-	}{RenderKeycap("d", "back", true), HitTogglePRDiff})
 
 	if target, ok := m.diffSelectionTarget(p, files); ok && p.PR.State == "open" && !p.PR.Merged {
 		commentLbl := fmt.Sprintf("comment L%d", target.Line)
@@ -231,39 +226,49 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 		}{RenderToggle("x", resLbl, th.Resolved, true), HitToggleResolveThread})
 	}
 
-	if p.PR.State == "open" && !p.PR.Merged {
+	if p.PR.State == "open" && !p.PR.Merged && (m.tall || len(m.draftComments[p.PR.Number]) > 0) {
 		reviewLbl := "review"
 		if drafts := m.draftComments[p.PR.Number]; len(drafts) > 0 {
 			reviewLbl = fmt.Sprintf("review(%d)", len(drafts))
 		}
-		if p.PR.Mergeable == "CONFLICTING" {
-			actionItems = append(actionItems, struct {
-				text   string
-				action HitAction
-			}{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
-		} else if p.PR.IsBehind() {
-			actionItems = append(actionItems, struct {
-				text   string
-				action HitAction
-			}{RenderKeycap("U", "update", false), HitOpenUpdateBranchModal})
+		if m.tall {
+			if p.PR.Mergeable == "CONFLICTING" {
+				actionItems = append(actionItems, struct {
+					text   string
+					action HitAction
+				}{RenderKeycap("X", "resolve", false), HitOpenConflictModal})
+			} else if p.PR.IsBehind() {
+				actionItems = append(actionItems, struct {
+					text   string
+					action HitAction
+				}{RenderKeycap("U", "update", false), HitOpenUpdateBranchModal})
+			}
 		}
-		actionItems = append(actionItems,
-			struct {
+		actionItems = append(actionItems, struct {
+			text   string
+			action HitAction
+		}{RenderKeycap("A", reviewLbl, false), HitOpenReviewModal})
+		if m.tall {
+			actionItems = append(actionItems, struct {
 				text   string
 				action HitAction
-			}{RenderKeycap("A", reviewLbl, false), HitOpenReviewModal},
-			struct {
-				text   string
-				action HitAction
-			}{RenderKeycap("M", "merge", p.PR.Mergeable != "CONFLICTING"), HitOpenMergeModal},
-		)
+			}{RenderKeycap("M", "merge", p.PR.Mergeable != "CONFLICTING"), HitOpenMergeModal})
+		}
 	}
 
+	tallLbl := "full diff"
+	if m.tall {
+		tallLbl = "show pr"
+	}
 	actionItems = append(actionItems,
 		struct {
 			text   string
 			action HitAction
-		}{RenderToggle("w", "wrap", m.wrap, true), HitToggleWrap},
+		}{RenderKeycap("z", tallLbl, false), HitToggleTall},
+		struct {
+			text   string
+			action HitAction
+		}{RenderKeycap("c", "copy link", false), HitCopyLink},
 		struct {
 			text   string
 			action HitAction
@@ -355,12 +360,8 @@ func (m *Model) buildPROverviewLines(p github.PRPipeline, width int) []string {
 	}
 	textW := max(10, width-2)
 	for _, raw := range strings.Split(strings.ReplaceAll(body, "\r", ""), "\n") {
-		if m.wrap {
-			for _, seg := range wrapPlain(raw, textW) {
-				lines = append(lines, " "+seg)
-			}
-		} else {
-			lines = append(lines, " "+ansi.Truncate(raw, textW, "…"))
+		for _, seg := range wrapPlain(raw, textW) {
+			lines = append(lines, " "+seg)
 		}
 	}
 	return lines
@@ -464,13 +465,7 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 			style = style.Bold(true)
 		}
 
-		var wrapped []string
-		if m.wrap {
-			wrapped = wrapPlain(pl.Text, textW)
-		} else {
-			wrapped = []string{ansi.Truncate(pl.Text, textW, "…")}
-		}
-		for wi, seg := range wrapped {
+		for wi, seg := range wrapPlain(pl.Text, textW) {
 			g := gutter
 			if wi > 0 {
 				g = strings.Repeat(" ", gutterW)

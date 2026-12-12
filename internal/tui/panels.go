@@ -55,7 +55,6 @@ const (
 	HitTogglePROpen
 	HitTogglePRMine
 	HitTogglePRRunning
-	HitTogglePRDiff
 	HitSelectDiffFile
 	HitSelectDiffLine
 	HitOpenInlineComment
@@ -223,17 +222,21 @@ func (m *Model) renderTopBar(width int, hits *[]Hitbox) string {
 }
 
 func (m *Model) renderCompactTabs(width int, hits *[]Hitbox) string {
-	firstTab := "prs"
-	if m.ctrl.View == app.ViewRuns {
-		firstTab = "runs"
-	}
-	tabs := []struct {
+	type tabItem struct {
 		key, name, panel string
-	}{
-		{"1", firstTab, "builds"},
+	}
+	tabs := []tabItem{
+		{"1", "runs", "builds"},
 		{"2", "jobs", "jobs"},
 		{"3", "steps", "steps"},
 		{"4", "log", "log"},
+	}
+	if m.ctrl.View == app.ViewPRs {
+		tabs = []tabItem{
+			{"1", "prs", "builds"},
+			{"2", "files", "steps"},
+			{"3", "diff", "log"},
+		}
 	}
 	var sb strings.Builder
 	sb.WriteByte(' ')
@@ -552,7 +555,7 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 	gap1 := max(1, innerW-lipgloss.Width(titleStr)-headW)
 	row1 := titleStr + strings.Repeat(" ", gap1) + headStyled
 
-	// Row 2: Metadata + failing warning
+	// Row 2: Metadata + linked PR badge + failing warning
 	var metaParts []string
 	for _, p := range []string{build.Event, build.Actor, strings.Join(build.Workflows, " + ")} {
 		if p != "" {
@@ -566,10 +569,43 @@ func (m *Model) renderBuildPanel(rect Rect, hits *[]Hitbox) string {
 	if build.Failing {
 		failWarn = StyleBad.Render("a job has already failed; the rest is finishing")
 	}
-	metaMax := max(8, innerW-lipgloss.Width(failWarn)-4)
+	prBtn := ""
+	if pr, stage, linked := c.LinkedPRForBuild(build); linked {
+		stageLbl := "checks"
+		if stage == github.StagePostMerge {
+			stageLbl = "post-merge"
+		}
+		prBtn = RenderKeycap("v", fmt.Sprintf("PR #%d %s", pr.PR.Number, stageLbl), false)
+	}
+
+	rightParts := ""
+	switch {
+	case prBtn != "" && failWarn != "":
+		rightParts = failWarn + " " + prBtn
+	case prBtn != "":
+		rightParts = prBtn
+	default:
+		rightParts = failWarn
+	}
+	metaMax := max(8, innerW-lipgloss.Width(rightParts)-4)
 	metaStr := "  " + StyleDim.Render(TruncateText(strings.Join(metaParts, " · "), metaMax))
-	gap2 := max(1, innerW-lipgloss.Width(metaStr)-lipgloss.Width(failWarn))
-	row2 := metaStr + strings.Repeat(" ", gap2) + failWarn
+	if lipgloss.Width(metaStr)+lipgloss.Width(rightParts)+1 > innerW && prBtn != "" && failWarn != "" {
+		rightParts = prBtn
+		metaMax = max(8, innerW-lipgloss.Width(rightParts)-4)
+		metaStr = "  " + StyleDim.Render(TruncateText(strings.Join(metaParts, " · "), metaMax))
+	}
+	gap2 := max(1, innerW-lipgloss.Width(metaStr)-lipgloss.Width(rightParts))
+	row2 := metaStr + strings.Repeat(" ", gap2) + rightParts
+	if prBtn != "" {
+		prX := rect.X + 1 + lipgloss.Width(metaStr) + gap2
+		if rightParts != prBtn {
+			prX += lipgloss.Width(failWarn) + 1
+		}
+		*hits = append(*hits, Hitbox{
+			Rect:   Rect{X: prX, Y: rect.Y + 2, W: lipgloss.Width(prBtn), H: 1},
+			Action: HitToggleView,
+		})
+	}
 
 	lines := []string{row1, row2}
 	lines = append(lines, m.renderBuildMetricsRows(rect, build, basis, len(lines), true, hits)...)
@@ -898,9 +934,6 @@ func (m *Model) renderLogPanel(rect Rect, hits *[]Hitbox) (string, int) {
 	tallLbl := "tall log"
 	if m.tall {
 		tallLbl = "show run"
-		if m.ctrl.View == app.ViewPRs {
-			tallLbl = "show pr"
-		}
 	}
 	actionItems = append(actionItems,
 		struct {

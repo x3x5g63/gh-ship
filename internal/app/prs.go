@@ -8,7 +8,6 @@ import (
 	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
-	"github.com/x3x5g63/gh-ship/internal/estimate"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
@@ -43,23 +42,9 @@ func (c *Controller) allMergedRuns() []github.Run {
 
 func (c *Controller) rebuildPRs(runs []github.Run) {
 	pipelines := github.AssemblePRPipelines(c.AllPRs, runs, time.Now(), PostMergeGrace)
-	for i := range pipelines {
-		if pipelines[i].HasChecks && github.IsActive(pipelines[i].Checks.State) {
-			usual := estimate.ComputeSpread(estimate.LikeBuilds(c.AllBuilds, pipelines[i].Checks, 16))
-			if usual.Known() {
-				pipelines[i].Checks.Usual = usual.Typical
-			}
-		}
-		if pipelines[i].HasPostMerge && github.IsActive(pipelines[i].PostMerge.State) {
-			usual := estimate.ComputeSpread(estimate.LikeBuilds(c.AllBuilds, pipelines[i].PostMerge, 16))
-			if usual.Known() {
-				pipelines[i].PostMerge.Usual = usual.Typical
-			}
-		}
-	}
 	c.AllPRPipelines = pipelines
 
-	// Auto-handoff when selected PR transitions from open -> merged, and notify on post-merge finish.
+	// Auto-handoff when selected PR transitions from open -> merged.
 	for _, p := range c.AllPRPipelines {
 		num := p.PR.Number
 		if wasMerged, seen := c.prevPRMerged[num]; seen && !wasMerged && p.PR.Merged {
@@ -69,20 +54,7 @@ func (c *Controller) rebuildPRs(runs []github.Run) {
 				c.clearJob()
 			}
 		}
-		if prevState, seen := c.prevPostMerge[num]; seen && github.IsActive(prevState) && p.HasPostMerge &&
-			!github.IsActive(p.PostMerge.State) && p.PostMerge.State != "skipped" {
-			if !c.opts.Demo && !c.opts.NoNotify && c.opts.OnFinished != nil {
-				b := p.PostMerge
-				b.Title = fmt.Sprintf("PR #%d post-merge: %s", num, p.PR.Title)
-				c.opts.OnFinished(b)
-			}
-		}
 		c.prevPRMerged[num] = p.PR.Merged
-		if p.HasPostMerge {
-			c.prevPostMerge[num] = p.PostMerge.State
-		} else {
-			c.prevPostMerge[num] = ""
-		}
 	}
 }
 
@@ -150,9 +122,6 @@ func (c *Controller) filterPRs() {
 	} else if !c.prStagePinned {
 		c.pickDefaultPRStage()
 	}
-	if c.View == ViewPRs {
-		c.rebuildJobs()
-	}
 }
 
 func (c *Controller) pickDefaultPRStage() {
@@ -208,19 +177,129 @@ func (c *Controller) HasWaitingPostMerge() bool {
 	return false
 }
 
-// ToggleView switches between ViewPRs and ViewRuns.
-func (c *Controller) ToggleView() tea.Cmd {
-	if c.View == ViewPRs {
-		c.View = ViewRuns
-	} else {
-		c.View = ViewPRs
+func shaMatches(full, candidate string) bool {
+	if full == "" || candidate == "" {
+		return false
 	}
-	c.clearJob()
-	c.rebuildJobs()
-	return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs())
+	if strings.EqualFold(full, candidate) {
+		return true
+	}
+	return len(candidate) >= 7 && strings.HasPrefix(strings.ToLower(full), strings.ToLower(candidate))
 }
 
-// SelectPR selects a pull request by number and loads its active stage jobs/logs.
+// LinkedPRForBuild returns the PR pipeline and stage matching build's commit SHA, if any.
+func (c *Controller) LinkedPRForBuild(build github.Build) (github.PRPipeline, string, bool) {
+	if !build.IsBuild {
+		return github.PRPipeline{}, "", false
+	}
+	sha := build.FullSHA
+	if sha == "" {
+		sha = build.SHA
+	}
+	if sha == "" {
+		return github.PRPipeline{}, "", false
+	}
+	for _, p := range c.AllPRPipelines {
+		if p.PR.MergeCommitSHA != "" && shaMatches(p.PR.MergeCommitSHA, sha) &&
+			(build.Event == "push" || !shaMatches(p.PR.HeadSHA, sha)) {
+			return p, github.StagePostMerge, true
+		}
+	}
+	for _, p := range c.AllPRPipelines {
+		if shaMatches(p.PR.HeadSHA, sha) {
+			return p, github.StageChecks, true
+		}
+	}
+	return github.PRPipeline{}, "", false
+}
+
+// JumpToRunsForPRStage switches to ViewRuns and focuses the commit run for the selected PR stage.
+func (c *Controller) JumpToRunsForPRStage(stage string) tea.Cmd {
+	if stage != github.StageChecks && stage != github.StagePostMerge {
+		stage = c.PRStage
+	}
+	var targetSHA string
+	if p, ok := c.SelectedPRPipeline(); ok {
+		if stage == github.StagePostMerge && p.PR.MergeCommitSHA != "" {
+			targetSHA = p.PR.MergeCommitSHA
+		} else if p.PR.HeadSHA != "" {
+			targetSHA = p.PR.HeadSHA
+		}
+	}
+
+	c.View = ViewRuns
+	if targetSHA != "" {
+		matchedKey := ""
+		var matchedBuild github.Build
+		for _, b := range c.AllBuilds {
+			if shaMatches(b.FullSHA, targetSHA) {
+				matchedKey = b.Key
+				matchedBuild = b
+				break
+			}
+		}
+		if matchedKey != "" {
+			if c.BranchFilter != "" && matchedBuild.Branch != c.BranchFilter {
+				c.BranchFilter = ""
+			}
+			if c.RunningOnly && !github.IsActive(matchedBuild.State) {
+				c.RunningOnly = false
+			}
+			if !c.ShowSkipped && matchedBuild.State == "skipped" {
+				c.ShowSkipped = true
+			}
+			c.SelectedKey = matchedKey
+			c.wantCommit = ""
+		} else {
+			c.wantCommit = strings.ToLower(targetSHA)
+			c.commitFetched = ""
+			c.BranchFilter = ""
+			c.RunningOnly = false
+		}
+	}
+	c.filterBuilds()
+	c.clearJob()
+	c.rebuildJobs()
+	return tea.Batch(c.fetchCommit(), c.fetchJobs())
+}
+
+// JumpToPRFromRun switches to ViewPRs and focuses the PR linked to the selected run, if any.
+func (c *Controller) JumpToPRFromRun() tea.Cmd {
+	b, hasBuild := c.SelectedBuild()
+	c.View = ViewPRs
+	if hasBuild {
+		if p, stage, linked := c.LinkedPRForBuild(b); linked {
+			if c.PROpenOnly {
+				activePost := p.PR.Merged && ((p.HasPostMerge && github.IsActive(p.PostMerge.State)) || p.WaitingPostMerge)
+				if p.PR.State == "closed" && !activePost {
+					c.PROpenOnly = false
+				}
+			}
+			if c.PRMineOnly && c.CurrentUser != "" && p.PR.Author != c.CurrentUser {
+				c.PRMineOnly = false
+			}
+			if c.PRRunningOnly && !prIsActive(p) {
+				c.PRRunningOnly = false
+			}
+			c.SelectedPR = p.PR.Number
+			c.PRStage = stage
+			c.prStagePinned = true
+		}
+	}
+	c.filterPRs()
+	c.clearJob()
+	return tea.Batch(c.fetchPRMissingRuns(), c.fetchSelectedPRFiles())
+}
+
+// ToggleView switches between ViewPRs and ViewRuns, preserving PR/Run context when linked.
+func (c *Controller) ToggleView() tea.Cmd {
+	if c.View == ViewPRs {
+		return c.JumpToRunsForPRStage("")
+	}
+	return c.JumpToPRFromRun()
+}
+
+// SelectPR selects a pull request by number and loads its stage runs and changed files.
 func (c *Controller) SelectPR(number int) tea.Cmd {
 	if number == c.SelectedPR {
 		return nil
@@ -239,8 +318,7 @@ func (c *Controller) SelectPR(number int) tea.Cmd {
 	c.prStagePinned = false
 	c.pickDefaultPRStage()
 	c.clearJob()
-	c.rebuildJobs()
-	return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs())
+	return tea.Batch(c.fetchPRMissingRuns(), c.fetchSelectedPRFiles())
 }
 
 // MovePR moves the selected PR by delta.
@@ -263,8 +341,7 @@ func (c *Controller) SelectPRStage(stage string) tea.Cmd {
 	}
 	c.PRStage = stage
 	c.clearJob()
-	c.rebuildJobs()
-	return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs())
+	return c.fetchPRMissingRuns()
 }
 
 // TogglePRStage flips between PR Checks and Post-Merge stages.
@@ -279,7 +356,7 @@ func (c *Controller) TogglePRStage() tea.Cmd {
 func (c *Controller) TogglePROpen() tea.Cmd {
 	c.PROpenOnly = !c.PROpenOnly
 	c.filterPRs()
-	return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs())
+	return tea.Batch(c.fetchPRMissingRuns(), c.fetchSelectedPRFiles())
 }
 
 // TogglePRMine toggles filtering to PRs authored by the authenticated user.
@@ -290,7 +367,7 @@ func (c *Controller) TogglePRMine() tea.Cmd {
 		cmd = c.fetchCurrentUser()
 	}
 	c.filterPRs()
-	return tea.Batch(cmd, c.fetchPRMissingRuns(), c.fetchJobs())
+	return tea.Batch(cmd, c.fetchPRMissingRuns(), c.fetchSelectedPRFiles())
 }
 
 // TogglePRRunning toggles filtering to active PRs only.
@@ -302,7 +379,7 @@ func (c *Controller) TogglePRRunning() tea.Cmd {
 		}
 	}
 	c.filterPRs()
-	return tea.Batch(c.fetchPRMissingRuns(), c.fetchJobs())
+	return tea.Batch(c.fetchPRMissingRuns(), c.fetchSelectedPRFiles())
 }
 
 func (c *Controller) fetchPullRequests() tea.Cmd {
@@ -372,6 +449,13 @@ func (c *Controller) PRComments(prNum int) []github.PRComment {
 	return c.prComments[prNum]
 }
 
+func (c *Controller) fetchSelectedPRFiles() tea.Cmd {
+	if c.View != ViewPRs || c.SelectedPR <= 0 {
+		return nil
+	}
+	return c.FetchPRFiles(c.SelectedPR)
+}
+
 // FetchPRFiles loads changed files and inline comments for prNum unless already cached.
 func (c *Controller) FetchPRFiles(prNum int) tea.Cmd {
 	if c.Repo == "" || prNum <= 0 {
@@ -391,7 +475,12 @@ func (c *Controller) FetchPRFiles(prNum int) tea.Cmd {
 			break
 		}
 	}
+	loadKey := fmt.Sprintf("%d@%s", prNum, headSHA)
+	if c.PRFilesLoading && c.prFilesLoadingKey == loadKey {
+		return tea.Batch(cmds...)
+	}
 	c.PRFilesLoading = true
+	c.prFilesLoadingKey = loadKey
 	c.PRFilesError = ""
 	repo := c.Repo
 	path := fmt.Sprintf("repos/%s/pulls/%d/files?per_page=100", repo, prNum)
