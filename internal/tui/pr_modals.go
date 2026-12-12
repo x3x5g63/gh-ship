@@ -71,10 +71,19 @@ func RenderReviewModal(bg string, p github.PRPipeline, eventIdx int, comment str
 	return OverlayPanel(bg, panel, termW, termH, true)
 }
 
-// RenderInlineCommentModal renders the centered modal for adding an inline comment on a diff line/range ([i]).
-func RenderInlineCommentModal(bg string, p github.PRPipeline, target github.PRComment, body string, draftMode bool, busy bool, termW, termH int) (string, Rect) {
-	modalW := clampInt(termW-8, 52, 80)
-	modalH := clampInt(termH-6, 14, 16)
+// InlineCommentMode selects whether an inline modal posts a reply, a new comment, or stages a review draft.
+type InlineCommentMode int
+
+const (
+	InlineModePost InlineCommentMode = iota
+	InlineModeDraft
+	InlineModeReply
+)
+
+// RenderInlineCommentModal renders the centered modal for adding/replying to an inline comment ([i]).
+func RenderInlineCommentModal(bg string, p github.PRPipeline, target github.PRComment, replyThread *github.PRComment, body string, mode InlineCommentMode, busy bool, termW, termH int) (string, Rect) {
+	modalW := clampInt(termW-8, 52, 82)
+	modalH := clampInt(termH-6, 14, 17)
 	innerW := modalW - 2
 
 	loc := fmt.Sprintf(" %s : L%d (%s)", target.Path, target.Line, target.Side)
@@ -82,40 +91,66 @@ func RenderInlineCommentModal(bg string, p github.PRPipeline, target github.PRCo
 		loc = fmt.Sprintf(" %s : L%d–L%d (%s)", target.Path, target.StartLine, target.Line, target.Side)
 	}
 
+	title := "inline comment"
 	var lines []string
 	lines = append(lines, " "+StyleBold.Render(TruncateText(fmt.Sprintf("PR #%d inline comment", p.PR.Number), innerW-2)))
 	lines = append(lines, StyleInfo.Render(TruncateText(loc, innerW-1)))
+	if replyThread != nil {
+		title = "reply to thread"
+		snippet := strings.ReplaceAll(strings.TrimSpace(replyThread.Body), "\n", " ")
+		lines = append(lines, StyleDim.Render(TruncateText(fmt.Sprintf(" ↳ @%s: %s", replyThread.Author, snippet), innerW-1)))
+	}
 	lines = append(lines, StyleDim.Render(strings.Repeat("─", innerW)))
 
-	postRadio, postLbl := "●", StyleAccentBd.Render("Post comment now")
-	draftRadio, draftLbl := "○", StyleDim.Render("Add to review draft ([A])")
-	if draftMode {
-		postRadio, postLbl = "○", StyleDim.Render("Post comment now")
-		draftRadio, draftLbl = "●", StyleAccentBd.Render("Add to review draft ([A])")
+	type opt struct {
+		mode  InlineCommentMode
+		label string
 	}
-	lines = append(lines, fmt.Sprintf(" %s %s   %s %s", StyleAccentBd.Render(postRadio), postLbl, StyleAccentBd.Render(draftRadio), draftLbl))
+	opts := []opt{
+		{InlineModePost, "Post comment now"},
+		{InlineModeDraft, "Add to review draft ([A])"},
+	}
+	if replyThread != nil {
+		opts = []opt{
+			{InlineModeReply, "Reply to thread"},
+			{InlineModePost, "New comment"},
+			{InlineModeDraft, "Review draft ([A])"},
+		}
+	}
+	var pills []string
+	for _, o := range opts {
+		radio, lbl := "○", StyleDim.Render(o.label)
+		if mode == o.mode {
+			radio, lbl = "●", StyleAccentBd.Render(o.label)
+		}
+		pills = append(pills, StyleAccentBd.Render(radio)+" "+lbl)
+	}
+	lines = append(lines, " "+strings.Join(pills, "   "))
 	lines = append(lines, "")
 
 	prompt := body + StyleAccentBd.Render("█")
 	if body == "" {
-		prompt = StyleDim.Render("type your inline comment…")
+		prompt = StyleDim.Render("type your comment…")
 	}
 	lines = append(lines, " "+StyleAccentBd.Render(">")+" "+TruncateText(prompt, innerW-4))
 	lines = append(lines, "")
 
 	actionLbl := "post comment"
-	if draftMode {
+	switch mode {
+	case InlineModeDraft:
 		actionLbl = "add to draft"
+	case InlineModeReply:
+		actionLbl = "post reply"
 	}
 	footer := RenderKeycap("Enter", actionLbl, true) + "   " +
-		RenderKeycap("Tab", "toggle post/draft", false) + "   " +
+		RenderKeycap("Tab", "switch mode", false) + "   " +
 		RenderKeycap("Esc", "cancel", false)
 	if busy {
-		footer = StyleAccent.Render("posting inline comment…")
+		footer = StyleAccent.Render("submitting comment…")
 	}
 	lines = append(lines, " "+footer)
 
-	panel := RenderPanel("inline comment", "", "esc cancels", ColorDim, modalW, modalH, true, ColorAccent, strings.Join(lines, "\n"))
+	panel := RenderPanel(title, "", "esc cancels", ColorDim, modalW, modalH, true, ColorAccent, strings.Join(lines, "\n"))
 	return OverlayPanel(bg, panel, termW, termH, true)
 }
 
@@ -352,5 +387,66 @@ func RenderRerunModal(bg string, view app.ViewMode, pr *github.PRPipeline, prSta
 		border = ColorWarn
 	}
 	panel := RenderPanel(title, "", "esc cancels", ColorDim, modalW, modalH, true, border, strings.Join(lines, "\n"))
+	return OverlayPanel(bg, panel, termW, termH, true)
+}
+
+// RenderConversationCommentModal renders the centered modal for posting a PR-level Conversation comment ([i]).
+func RenderConversationCommentModal(bg string, p github.PRPipeline, body string, busy bool, termW, termH int) (string, Rect) {
+	modalW := clampInt(termW-8, 52, 80)
+	modalH := clampInt(termH-6, 12, 15)
+	innerW := modalW - 2
+
+	var lines []string
+	lines = append(lines, " "+StyleBold.Render(TruncateText(fmt.Sprintf("#%d %s", p.PR.Number, p.PR.Title), innerW-2)))
+	lines = append(lines, StyleDim.Render(TruncateText(fmt.Sprintf(" %s → %s · posts a conversation comment on GitHub", p.PR.HeadRef, p.PR.BaseRef), innerW-1)))
+	lines = append(lines, StyleDim.Render(strings.Repeat("─", innerW)))
+
+	prompt := body + StyleAccentBd.Render("█")
+	if body == "" {
+		prompt = StyleDim.Render("write a comment on this pull request…")
+	}
+	lines = append(lines, " "+StyleAccentBd.Render(">")+" "+TruncateText(prompt, innerW-4))
+	lines = append(lines, "")
+
+	footer := RenderKeycap("Enter", "post comment", true) + "   " + RenderKeycap("Esc", "cancel", false)
+	if busy {
+		footer = StyleAccent.Render("posting comment…")
+	}
+	lines = append(lines, " "+footer)
+
+	panel := RenderPanel(fmt.Sprintf("comment #%d", p.PR.Number), "", "esc cancels", ColorDim, modalW, modalH, true, ColorAccent, strings.Join(lines, "\n"))
+	return OverlayPanel(bg, panel, termW, termH, true)
+}
+
+// RenderDraftModal renders the centered confirmation modal for toggling PR Draft <-> Ready ([D]).
+func RenderDraftModal(bg string, p github.PRPipeline, busy bool, termW, termH int) (string, Rect) {
+	modalW := clampInt(termW-8, 52, 78)
+	modalH := clampInt(termH-6, 11, 14)
+	innerW := modalW - 2
+
+	toDraft := !p.PR.Draft
+	title := fmt.Sprintf("ready #%d", p.PR.Number)
+	desc := "Marks this draft pull request as ready for review and notifies reviewers."
+	actionLbl := "confirm ready for review"
+	if toDraft {
+		title = fmt.Sprintf("draft #%d", p.PR.Number)
+		desc = "Converts this pull request back to draft (prevents merging until marked ready)."
+		actionLbl = "confirm convert to draft"
+	}
+
+	var lines []string
+	lines = append(lines, " "+StyleBold.Render(TruncateText(fmt.Sprintf("#%d %s", p.PR.Number, p.PR.Title), innerW-2)))
+	lines = append(lines, StyleDim.Render(TruncateText(fmt.Sprintf(" %s → %s · author: %s", p.PR.HeadRef, p.PR.BaseRef, p.PR.Author), innerW-1)))
+	lines = append(lines, StyleDim.Render(strings.Repeat("─", innerW)))
+	lines = append(lines, " "+StyleText.Render(TruncateText(desc, innerW-2)))
+	lines = append(lines, "")
+
+	footer := RenderKeycap("Enter/y", actionLbl, true) + "   " + RenderKeycap("Esc/n", "cancel", false)
+	if busy {
+		footer = StyleAccent.Render("updating pull request draft state…")
+	}
+	lines = append(lines, " "+footer)
+
+	panel := RenderPanel(title, "", "esc cancels", ColorDim, modalW, modalH, true, ColorWarn, strings.Join(lines, "\n"))
 	return OverlayPanel(bg, panel, termW, termH, true)
 }

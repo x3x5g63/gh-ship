@@ -396,9 +396,6 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 		{RenderKeycap("t", "stage", false), HitTogglePRStage},
 		{RenderKeycap("v", "runs", true), HitToggleView},
 	}
-	if scope, ok := c.CurrentRerunScope(); ok && scope.CanRerunFailed() {
-		row2Btns = append(row2Btns, prActionBtn{RenderKeycap("R", "rerun", false), HitOpenRerunModal})
-	}
 	row2 := renderBtnRow(leftRow2, stageY, row2Btns)
 
 	// Row 3: Active stage status detail + PR workflow actions.

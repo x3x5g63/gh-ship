@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -290,6 +291,127 @@ func TestDemoClientResponds(t *testing.T) {
 	files, err := ParsePRFiles(filesResp.Body)
 	if err != nil || len(files) != 2 || files[0].Patch == "" {
 		t.Fatalf("ParsePRFiles failed: files=%+v err=%v", files, err)
+	}
+
+	// Verify PRDetailGraphQLQuery + mutations on DemoClient.
+	detailResp, err := demo.GraphQL(t.Context(), PRDetailGraphQLQuery, map[string]any{"owner": "acme", "name": "storefront", "number": 15})
+	if err != nil {
+		t.Fatalf("DemoClient PRDetailGraphQLQuery error: %v", err)
+	}
+	detail15, err := ParsePRDetailGraphQL(detailResp.Body)
+	if err != nil {
+		t.Fatalf("ParsePRDetailGraphQL error: %v", err)
+	}
+	if detail15.Number != 15 || detail15.NodeID != "PR_demo_15" || detail15.Milestone != "v2.4 Checkout" {
+		t.Fatalf("unexpected PR #15 detail header: %+v", detail15)
+	}
+	if len(detail15.Labels) != 2 || len(detail15.Reviewers) != 1 || detail15.Reviewers[0].Login != "tomas" || !detail15.Reviewers[0].Requested {
+		t.Fatalf("unexpected PR #15 sidebar metadata: labels=%+v reviewers=%+v", detail15.Labels, detail15.Reviewers)
+	}
+	if len(detail15.LinkedIssues) != 1 || detail15.LinkedIssues[0].Number != 412 {
+		t.Fatalf("unexpected PR #15 linked issues: %+v", detail15.LinkedIssues)
+	}
+	if len(detail15.Commits) != 1 || detail15.Commits[0].ShortSHA != "9a2d5ef" || detail15.Commits[0].CheckState != "running" {
+		t.Fatalf("unexpected PR #15 commits: %+v", detail15.Commits)
+	}
+	if detail15.ViewedFiles["app/javascript/controllers/apple_pay_controller.js"] != "VIEWED" {
+		t.Fatalf("unexpected viewed files map: %+v", detail15.ViewedFiles)
+	}
+	if len(detail15.Timeline) != 4 || detail15.Timeline[3].Kind != TimelineComment {
+		t.Fatalf("unexpected PR #15 timeline: %+v", detail15.Timeline)
+	}
+
+	// Post a PR conversation comment, reply to thread on PR #13, toggle viewed & draft mutations.
+	if _, err := demo.Post(t.Context(), "repos/acme/storefront/issues/15/comments", map[string]any{"body": "Ship it!"}); err != nil {
+		t.Fatalf("DemoClient issue comment error: %v", err)
+	}
+	if _, err := demo.GraphQL(t.Context(), MarkFileAsViewedMutation, map[string]any{
+		"pullRequestId": "PR_demo_15",
+		"path":          "app/views/checkouts/show.html.erb",
+	}); err != nil {
+		t.Fatalf("MarkFileAsViewedMutation error: %v", err)
+	}
+	if _, err := demo.GraphQL(t.Context(), ConvertPullRequestToDraftMutation, map[string]any{"pullRequestId": "PR_demo_15"}); err != nil {
+		t.Fatalf("ConvertPullRequestToDraftMutation error: %v", err)
+	}
+	if _, err := demo.GraphQL(t.Context(), AddPullRequestReviewThreadReplyMutation, map[string]any{
+		"threadId": "PRRT_demo_5001",
+		"body":     "Subtotal only, updating spec.",
+	}); err != nil {
+		t.Fatalf("AddPullRequestReviewThreadReplyMutation error: %v", err)
+	}
+	detail15After, err := demo.GraphQL(t.Context(), PRDetailGraphQLQuery, map[string]any{"owner": "acme", "name": "storefront", "number": 15})
+	if err != nil {
+		t.Fatalf("reload PR #15 detail error: %v", err)
+	}
+	parsedAfter, err := ParsePRDetailGraphQL(detail15After.Body)
+	if err != nil {
+		t.Fatalf("ParsePRDetailGraphQL after mutations error: %v", err)
+	}
+	if len(parsedAfter.Timeline) != 5 || parsedAfter.ViewedFiles["app/views/checkouts/show.html.erb"] != "VIEWED" {
+		t.Fatalf("expected updated timeline (5) and viewed file, got timeline=%d viewed=%+v", len(parsedAfter.Timeline), parsedAfter.ViewedFiles)
+	}
+	detail13Resp, err := demo.GraphQL(t.Context(), PRDetailGraphQLQuery, map[string]any{"owner": "acme", "name": "storefront", "number": 13})
+	if err != nil {
+		t.Fatalf("PR #13 detail error: %v", err)
+	}
+	parsed13, err := ParsePRDetailGraphQL(detail13Resp.Body)
+	if err != nil {
+		t.Fatalf("ParsePRDetailGraphQL #13 error: %v", err)
+	}
+	if len(parsed13.Threads) != 2 || parsed13.Threads[1].Body != "Subtotal only, updating spec." {
+		t.Fatalf("expected 2 comments on PR #13 thread after reply, got %+v", parsed13.Threads)
+	}
+	// Guard against GraphQL schema regressions: PullRequestReview.comments must not request diffSide/startDiffSide.
+	if _, afterReview, ok := strings.Cut(PRDetailGraphQLQuery, "... on PullRequestReview"); ok {
+		if strings.Contains(afterReview, "diffSide") || strings.Contains(afterReview, "startDiffSide") {
+			t.Fatalf("PullRequestReview.comments must not query diffSide/startDiffSide (unsupported on PullRequestReviewComment)")
+		}
+	}
+	// Verify string fullDatabaseId values returned by live GitHub GraphQL parse cleanly.
+	liveSample := `{
+	  "data": {
+	    "repository": {
+	      "pullRequest": {
+	        "id": "PR_live_6",
+	        "number": 6,
+	        "updatedAt": "2026-12-11T04:23:19Z",
+	        "headRefOid": "26debab3719bd48cd0d9fac2b2234c245f790823",
+	        "authorAssociation": "OWNER",
+	        "reviewThreads": {
+	          "nodes": [{
+	            "id": "PRRT_live_1",
+	            "isResolved": true,
+	            "path": "docs/v2-guide.md",
+	            "line": 5,
+	            "diffSide": "RIGHT",
+	            "startLine": 3,
+	            "startDiffSide": "RIGHT",
+	            "comments": {"nodes": [{"fullDatabaseId": "4882818790", "body": "sample", "createdAt": "2026-12-11T03:46:45Z", "author": {"login": "x3x5g63"}}]}
+	          }]
+	        },
+	        "timelineItems": {
+	          "nodes": [{
+	            "__typename": "PullRequestReview",
+	            "id": "PRR_live_1",
+	            "author": {"login": "x3x5g63"},
+	            "authorAssociation": "OWNER",
+	            "body": "",
+	            "state": "COMMENTED",
+	            "createdAt": "2026-12-11T03:46:45Z",
+	            "comments": {"nodes": [{"fullDatabaseId": "4882818790", "path": "docs/v2-guide.md", "line": 5, "startLine": 3, "body": "sample", "createdAt": "2026-12-11T03:46:45Z", "author": {"login": "x3x5g63"}}]}
+	          }]
+	        }
+	      }
+	    }
+	  }
+	}`
+	liveParsed, err := ParsePRDetailGraphQL([]byte(liveSample))
+	if err != nil {
+		t.Fatalf("ParsePRDetailGraphQL live sample error: %v", err)
+	}
+	if len(liveParsed.Threads) != 1 || liveParsed.Threads[0].ID != 4882818790 || len(liveParsed.Timeline) != 1 || liveParsed.Timeline[0].Comments[0].ID != 4882818790 {
+		t.Fatalf("expected string fullDatabaseId 4882818790 parsed, got threads=%+v timeline=%+v", liveParsed.Threads, liveParsed.Timeline)
 	}
 }
 

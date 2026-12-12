@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"time"
@@ -213,20 +214,8 @@ func (c *Controller) LinkedPRForBuild(build github.Build) (github.PRPipeline, st
 	return github.PRPipeline{}, "", false
 }
 
-// JumpToRunsForPRStage switches to ViewRuns and focuses the commit run for the selected PR stage.
-func (c *Controller) JumpToRunsForPRStage(stage string) tea.Cmd {
-	if stage != github.StageChecks && stage != github.StagePostMerge {
-		stage = c.PRStage
-	}
-	var targetSHA string
-	if p, ok := c.SelectedPRPipeline(); ok {
-		if stage == github.StagePostMerge && p.PR.MergeCommitSHA != "" {
-			targetSHA = p.PR.MergeCommitSHA
-		} else if p.PR.HeadSHA != "" {
-			targetSHA = p.PR.HeadSHA
-		}
-	}
-
+// JumpToRunsForCommit switches to ViewRuns and focuses the build for the given commit SHA.
+func (c *Controller) JumpToRunsForCommit(targetSHA string) tea.Cmd {
 	c.View = ViewRuns
 	if targetSHA != "" {
 		matchedKey := ""
@@ -261,6 +250,22 @@ func (c *Controller) JumpToRunsForPRStage(stage string) tea.Cmd {
 	c.clearJob()
 	c.rebuildJobs()
 	return tea.Batch(c.fetchCommit(), c.fetchJobs())
+}
+
+// JumpToRunsForPRStage switches to ViewRuns and focuses the commit run for the selected PR stage.
+func (c *Controller) JumpToRunsForPRStage(stage string) tea.Cmd {
+	if stage != github.StageChecks && stage != github.StagePostMerge {
+		stage = c.PRStage
+	}
+	var targetSHA string
+	if p, ok := c.SelectedPRPipeline(); ok {
+		if stage == github.StagePostMerge && p.PR.MergeCommitSHA != "" {
+			targetSHA = p.PR.MergeCommitSHA
+		} else if p.PR.HeadSHA != "" {
+			targetSHA = p.PR.HeadSHA
+		}
+	}
+	return c.JumpToRunsForCommit(targetSHA)
 }
 
 // JumpToPRFromRun switches to ViewPRs and focuses the PR linked to the selected run, if any.
@@ -449,11 +454,79 @@ func (c *Controller) PRComments(prNum int) []github.PRComment {
 	return c.prComments[prNum]
 }
 
+// PRDetail returns cached PR detail (timeline, commits, sidebar metadata, viewed files) for prNum.
+func (c *Controller) PRDetail(prNum int) (github.PRDetail, bool) {
+	cached, ok := c.prDetails[prNum]
+	if !ok || cached.detail.Number != prNum {
+		return github.PRDetail{}, false
+	}
+	return cached.detail, true
+}
+
+func (c *Controller) prDetailMeta(prNum int) (updatedAt, headSHA string) {
+	for _, p := range c.AllPRs {
+		if p.Number == prNum {
+			return p.UpdatedAt, p.HeadSHA
+		}
+	}
+	return "", ""
+}
+
+func (c *Controller) prDetailIsFresh(prNum int) bool {
+	cached, ok := c.prDetails[prNum]
+	if !ok {
+		return false
+	}
+	updatedAt, headSHA := c.prDetailMeta(prNum)
+	return cached.updatedAt == updatedAt && cached.headSHA == headSHA
+}
+
+// FetchPRDetail loads full PR timeline, commits, and sidebar metadata unless fresh in cache.
+func (c *Controller) FetchPRDetail(prNum int) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 {
+		return nil
+	}
+	if c.prDetailIsFresh(prNum) {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	updatedAt, headSHA := c.prDetailMeta(prNum)
+	loadKey := fmt.Sprintf("%d@%s@%s", prNum, updatedAt, headSHA)
+	if c.PRDetailLoading && c.prDetailLoadingKey == loadKey {
+		return nil
+	}
+	c.PRDetailLoading = true
+	c.prDetailLoadingKey = loadKey
+	c.PRDetailError = ""
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp, err := c.client.GraphQL(ctx, github.PRDetailGraphQLQuery, map[string]any{
+			"owner":  owner,
+			"name":   name,
+			"number": prNum,
+		})
+		if err != nil {
+			return prDetailMsg{repo: repo, prNum: prNum, updatedAt: updatedAt, headSHA: headSHA, err: err}
+		}
+		detail, parseErr := github.ParsePRDetailGraphQL(resp.Body)
+		if parseErr != nil {
+			return prDetailMsg{repo: repo, prNum: prNum, updatedAt: updatedAt, headSHA: headSHA, err: parseErr}
+		}
+		return prDetailMsg{repo: repo, prNum: prNum, updatedAt: updatedAt, headSHA: headSHA, detail: detail}
+	}
+}
+
 func (c *Controller) fetchSelectedPRFiles() tea.Cmd {
 	if c.View != ViewPRs || c.SelectedPR <= 0 {
 		return nil
 	}
-	return c.FetchPRFiles(c.SelectedPR)
+	return tea.Batch(c.FetchPRFiles(c.SelectedPR), c.FetchPRDetail(c.SelectedPR))
 }
 
 // FetchPRFiles loads changed files and inline comments for prNum unless already cached.
@@ -622,6 +695,7 @@ func (c *Controller) SubmitReview(prNum int, event, body string, inline []github
 			toast:           toast,
 			clearDrafts:     true,
 			refreshComments: len(inline) > 0,
+			refreshDetail:   true,
 			err:             err,
 		}
 	}
@@ -650,7 +724,166 @@ func (c *Controller) PostInlineComment(prNum int, commitID string, comment githu
 			prNum:           prNum,
 			toast:           toast,
 			refreshComments: true,
+			refreshDetail:   true,
 			err:             err,
+		}
+	}
+}
+
+// PostConversationComment posts a top-level PR Conversation comment via the GitHub Issues Comments API.
+func (c *Controller) PostConversationComment(prNum int, body string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating || strings.TrimSpace(body) == "" {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/issues/%d/comments", repo, prNum)
+	payload := map[string]any{"body": strings.TrimSpace(body)}
+	toast := fmt.Sprintf("posted comment on PR #%d", prNum)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.Post(ctx, path, payload)
+		return prMutationMsg{
+			repo:          repo,
+			prNum:         prNum,
+			toast:         toast,
+			refreshDetail: true,
+			err:           err,
+		}
+	}
+}
+
+func (c *Controller) resolvePRNodeID(ctx context.Context, owner, name string, prNum int, cached string) (string, error) {
+	if cached != "" {
+		return cached, nil
+	}
+	detResp, err := c.client.GraphQL(ctx, github.PRDetailGraphQLQuery, map[string]any{
+		"owner":  owner,
+		"name":   name,
+		"number": prNum,
+	})
+	if err != nil {
+		return "", err
+	}
+	parsed, err := github.ParsePRDetailGraphQL(detResp.Body)
+	if err != nil {
+		return "", err
+	}
+	if parsed.NodeID == "" {
+		return "", fmt.Errorf("missing GraphQL node id for PR #%d", prNum)
+	}
+	return parsed.NodeID, nil
+}
+
+// ToggleDraftState converts an open PR between Draft and Ready for Review via GraphQL.
+func (c *Controller) ToggleDraftState(prNum int, toDraft bool) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	nodeID := ""
+	if d, ok := c.PRDetail(prNum); ok {
+		nodeID = d.NodeID
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	query := github.MarkPullRequestReadyForReviewMutation
+	toast := fmt.Sprintf("marked PR #%d ready for review", prNum)
+	if toDraft {
+		query = github.ConvertPullRequestToDraftMutation
+		toast = fmt.Sprintf("converted PR #%d to draft", prNum)
+	}
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		id, idErr := c.resolvePRNodeID(ctx, owner, name, prNum, nodeID)
+		if idErr != nil {
+			return prMutationMsg{repo: repo, prNum: prNum, err: idErr}
+		}
+		_, err := c.client.GraphQL(ctx, query, map[string]any{"pullRequestId": id})
+		return prMutationMsg{
+			repo:          repo,
+			prNum:         prNum,
+			toast:         toast,
+			refreshDetail: true,
+			err:           err,
+		}
+	}
+}
+
+// ReplyToReviewThread posts a reply to an existing GraphQL PR review thread.
+func (c *Controller) ReplyToReviewThread(prNum int, threadID, body string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || threadID == "" || c.PRMutating || strings.TrimSpace(body) == "" {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	toast := "replied to review thread"
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.GraphQL(ctx, github.AddPullRequestReviewThreadReplyMutation, map[string]any{
+			"threadId": threadID,
+			"body":     strings.TrimSpace(body),
+		})
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           toast,
+			refreshComments: true,
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// ToggleFileViewed marks or unmarks a changed file as viewed on GitHub via GraphQL.
+func (c *Controller) ToggleFileViewed(prNum int, filePath string, viewed bool) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || filePath == "" || c.PRMutating {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	nodeID := ""
+	if d, ok := c.PRDetail(prNum); ok {
+		nodeID = d.NodeID
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	query := github.MarkFileAsViewedMutation
+	toast := fmt.Sprintf("marked %s viewed", path.Base(filePath))
+	if !viewed {
+		query = github.UnmarkFileAsViewedMutation
+		toast = fmt.Sprintf("marked %s unviewed", path.Base(filePath))
+	}
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		id, idErr := c.resolvePRNodeID(ctx, owner, name, prNum, nodeID)
+		if idErr != nil {
+			return prFileViewedMsg{repo: repo, prNum: prNum, path: filePath, viewed: viewed, err: idErr}
+		}
+		_, err := c.client.GraphQL(ctx, query, map[string]any{
+			"pullRequestId": id,
+			"path":          filePath,
+		})
+		return prFileViewedMsg{
+			repo:   repo,
+			prNum:  prNum,
+			path:   filePath,
+			viewed: viewed,
+			toast:  toast,
+			err:    err,
 		}
 	}
 }
@@ -695,7 +928,7 @@ func (c *Controller) UpdatePRBranch(prNum int, headSHA string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_, err := c.client.Put(ctx, path, payload)
-		return prMutationMsg{repo: repo, prNum: prNum, toast: toast, err: err}
+		return prMutationMsg{repo: repo, prNum: prNum, toast: toast, refreshDetail: true, err: err}
 	}
 }
 
@@ -717,7 +950,7 @@ func (c *Controller) MergePR(prNum int, method, commitTitle string) tea.Cmd {
 		ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 		defer cancel()
 		_, err := c.client.Put(ctx, path, payload)
-		return prMutationMsg{repo: repo, prNum: prNum, toast: toast, merged: true, err: err}
+		return prMutationMsg{repo: repo, prNum: prNum, toast: toast, merged: true, refreshDetail: true, err: err}
 	}
 }
 

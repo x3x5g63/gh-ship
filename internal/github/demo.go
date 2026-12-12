@@ -47,6 +47,8 @@ type DemoClient struct {
 	mu          sync.Mutex
 	prs         []demoPRState
 	comments    map[int][]PRComment
+	timeline    map[int][]PRTimelineItem
+	viewedFiles map[int]map[string]string
 	nextComment int64
 	reruns      map[int64]demoRerun
 }
@@ -66,7 +68,7 @@ func NewDemoClient(started time.Time) *DemoClient {
 	prs := []demoPRState{
 		{
 			number: 15, title: "Add mobile Apple Pay button",
-			body:  "Adds Apple Pay express checkout button on mobile cart & checkout pages.\n\n- Renders Wallet button when `ApplePaySession.canMakePayments()` is true\n- Sends tokenized payment sheet payload to `CheckoutController#pay`",
+			body:  "Adds Apple Pay express checkout button on mobile cart & checkout pages.\n\n## Highlights\n\n- Renders Wallet button when `ApplePaySession.canMakePayments()` is true\n- Sends tokenized payment sheet payload to `CheckoutController#pay`\n\n| Metric | Before | This PR |\n| --- | --- | --- |\n| Mobile checkout steps | 4 | 2 |\n| JS bundle delta | 0 KB | +1.4 KB |\n\n<details>\n<summary>Testing notes</summary>\nVerified on iOS Simulator Safari 18 with sandbox merchant cert.\n</details>",
 			state: "open", author: "mira", headRef: "apple-pay", headSHA: padSHA("9a2d5ef"), baseRef: "main",
 			mergeable: "MERGEABLE", mergeStateStatus: "BEHIND", reviewDecision: "REVIEW_REQUIRED", additions: 42, deletions: 8, changedFiles: 2,
 			updatedAt: isoAgo(75),
@@ -118,10 +120,100 @@ func NewDemoClient(started time.Time) *DemoClient {
 			},
 		},
 	}
+	timeline := map[int][]PRTimelineItem{
+		15: {
+			{
+				Kind:      TimelineCommit,
+				Actor:     "mira",
+				State:     "running",
+				CreatedAt: isoAgo(420),
+				CommitSHA: "9a2d5ef",
+				CommitMsg: "Add mobile Apple Pay stimulus controller",
+			},
+			{
+				Kind:       TimelineLabeled,
+				Actor:      "mira",
+				CreatedAt:  isoAgo(360),
+				LabelName:  "payments",
+				LabelColor: "0e8a16",
+			},
+			{
+				Kind:        TimelineReviewRequested,
+				Actor:       "mira",
+				CreatedAt:   isoAgo(300),
+				TargetLogin: "tomas",
+			},
+			{
+				Kind:      TimelineComment,
+				ID:        "IC_demo_1501",
+				Actor:     "tomas",
+				ActorRole: "MEMBER",
+				Body:      "Looks clean overall! Checked #14 and confirmed the cart container stays stable on iOS Safari.\n\n> Make sure fallback card button stays visible when `canMakePayments()` returns `false`.",
+				CreatedAt: isoAgo(180),
+			},
+		},
+		14: {
+			{
+				Kind:      TimelineCommit,
+				Actor:     "mira",
+				State:     "success",
+				CreatedAt: isoAgo(260 * 60),
+				CommitSHA: "c07a3de",
+				CommitMsg: "Add gift cards to checkout",
+			},
+			{
+				Kind:      TimelineReview,
+				ID:        "PRR_demo_1401",
+				Actor:     "tomas",
+				ActorRole: "MEMBER",
+				State:     "APPROVED",
+				Body:      "LGTM! Balance deduction tests are thorough.",
+				CreatedAt: isoAgo(210 * 60),
+			},
+			{
+				Kind:      TimelineMerged,
+				Actor:     "mira",
+				CreatedAt: isoAgo(192),
+				CommitSHA: "4f1c2ab",
+			},
+		},
+		13: {
+			{
+				Kind:      TimelineCommit,
+				Actor:     "tomas",
+				State:     "failure",
+				CreatedAt: isoAgo(35 * 60),
+				CommitSHA: "b83e01d",
+				CommitMsg: "Show order totals with tax",
+			},
+			{
+				Kind:      TimelineReview,
+				ID:        "PRR_demo_1301",
+				Actor:     "mira",
+				ActorRole: "OWNER",
+				State:     "CHANGES_REQUESTED",
+				Body:      "Please clarify shipping tax behavior and resolve the merge conflict with `main`.",
+				CreatedAt: isoAgo(15 * 60),
+				Comments:  comments[13],
+			},
+		},
+	}
+	viewedFiles := map[int]map[string]string{
+		15: {
+			"app/javascript/controllers/apple_pay_controller.js": "VIEWED",
+			"app/views/checkouts/show.html.erb":                  "UNVIEWED",
+		},
+		13: {
+			"app/models/order_total.rb":       "UNVIEWED",
+			"spec/models/order_total_spec.rb": "UNVIEWED",
+		},
+	}
 	return &DemoClient{
 		origin:      origin,
 		prs:         prs,
 		comments:    comments,
+		timeline:    timeline,
+		viewedFiles: viewedFiles,
 		nextComment: 5002,
 		reruns:      make(map[int64]demoRerun),
 	}
@@ -201,6 +293,33 @@ func (d *DemoClient) Post(ctx context.Context, path string, payload any) (Respon
 			}
 		}
 		return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+	}
+	// repos/{owner}/{repo}/issues/{number}/comments
+	if len(parts) == 6 && parts[3] == "issues" && parts[5] == "comments" {
+		num, _ := strconv.Atoi(parts[4])
+		raw, _ := json.Marshal(payload)
+		var req struct {
+			Body string `json:"body"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		d.nextComment++
+		now := demoISO(time.Now().UTC())
+		d.timeline[num] = append(d.timeline[num], PRTimelineItem{
+			Kind:      TimelineComment,
+			ID:        fmt.Sprintf("IC_demo_%d", d.nextComment),
+			Actor:     "mira",
+			ActorRole: "OWNER",
+			Body:      req.Body,
+			CreatedAt: now,
+		})
+		for i := range d.prs {
+			if d.prs[i].number == num {
+				d.prs[i].updatedAt = now
+			}
+		}
+		return Response{StatusCode: http.StatusCreated, Body: []byte(fmt.Sprintf(`{"id":%d}`, d.nextComment))}, nil
 	}
 	// repos/{owner}/{repo}/pulls/{number}/comments
 	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "comments" {
@@ -366,6 +485,135 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 		})
 		return Response{StatusCode: http.StatusOK, Body: raw}, nil
 	}
+	if strings.Contains(query, "addPullRequestReviewThreadReply") {
+		threadID, _ := vars["threadId"].(string)
+		body, _ := vars["body"].(string)
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		var base PRComment
+		foundNum := 0
+		for num, list := range d.comments {
+			for _, c := range list {
+				if c.ThreadID == threadID {
+					base = c
+					foundNum = num
+					break
+				}
+			}
+			if foundNum > 0 {
+				break
+			}
+		}
+		if foundNum == 0 {
+			return Response{StatusCode: http.StatusNotFound}, fmt.Errorf("review thread %q not found", threadID)
+		}
+		d.nextComment++
+		now := demoISO(time.Now().UTC())
+		reply := PRComment{
+			ID:        d.nextComment,
+			ThreadID:  threadID,
+			Resolved:  base.Resolved,
+			Path:      base.Path,
+			Side:      base.Side,
+			Line:      base.Line,
+			StartSide: base.StartSide,
+			StartLine: base.StartLine,
+			Author:    "mira",
+			Body:      body,
+			CreatedAt: now,
+		}
+		d.comments[foundNum] = append(d.comments[foundNum], reply)
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"addPullRequestReviewThreadReply": map[string]any{
+					"comment": map[string]any{
+						"fullDatabaseId": fmt.Sprintf("%d", reply.ID),
+						"body":           reply.Body,
+						"createdAt":      reply.CreatedAt,
+						"author":         map[string]any{"login": reply.Author},
+					},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "markPullRequestReadyForReview") || strings.Contains(query, "convertPullRequestToDraft") {
+		prID, _ := vars["pullRequestId"].(string)
+		toDraft := strings.Contains(query, "convertPullRequestToDraft")
+		num, _ := strconv.Atoi(strings.TrimPrefix(prID, "PR_demo_"))
+		d.mu.Lock()
+		defer d.mu.Unlock()
+		found := false
+		for i := range d.prs {
+			if d.prs[i].number == num {
+				d.prs[i].draft = toDraft
+				d.prs[i].updatedAt = demoISO(time.Now().UTC())
+				found = true
+				break
+			}
+		}
+		if !found {
+			return Response{StatusCode: http.StatusNotFound}, fmt.Errorf("pull request %q not found", prID)
+		}
+		key := "markPullRequestReadyForReview"
+		if toDraft {
+			key = "convertPullRequestToDraft"
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				key: map[string]any{
+					"pullRequest": map[string]any{
+						"id":      prID,
+						"isDraft": toDraft,
+					},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "markFileAsViewed") || strings.Contains(query, "unmarkFileAsViewed") {
+		prID, _ := vars["pullRequestId"].(string)
+		path, _ := vars["path"].(string)
+		viewed := strings.Contains(query, "markFileAsViewed") && !strings.Contains(query, "unmarkFileAsViewed")
+		num, _ := strconv.Atoi(strings.TrimPrefix(prID, "PR_demo_"))
+		d.mu.Lock()
+		if d.viewedFiles == nil {
+			d.viewedFiles = make(map[int]map[string]string)
+		}
+		if d.viewedFiles[num] == nil {
+			d.viewedFiles[num] = make(map[string]string)
+		}
+		if viewed {
+			d.viewedFiles[num][path] = "VIEWED"
+		} else {
+			d.viewedFiles[num][path] = "UNVIEWED"
+		}
+		d.mu.Unlock()
+		key := "markFileAsViewed"
+		if !viewed {
+			key = "unmarkFileAsViewed"
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				key: map[string]any{
+					"pullRequest": map[string]any{"id": prID},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "timelineItems") {
+		var prNum int
+		switch v := vars["number"].(type) {
+		case int:
+			prNum = v
+		case int64:
+			prNum = int(v)
+		case float64:
+			prNum = int(v)
+		}
+		return d.prDetailGraphQLJSON(prNum)
+	}
 	if strings.Contains(query, "reviewThreads") {
 		var prNum int
 		switch v := vars["number"].(type) {
@@ -379,40 +627,12 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 		d.mu.Lock()
 		list := append([]PRComment(nil), d.comments[prNum]...)
 		d.mu.Unlock()
-		threadNodes := make([]map[string]any, 0, len(list))
-		for _, c := range list {
-			thID := c.ThreadID
-			if thID == "" {
-				thID = fmt.Sprintf("PRRT_demo_%d", c.ID)
-			}
-			threadNodes = append(threadNodes, map[string]any{
-				"id":                thID,
-				"isResolved":        c.Resolved,
-				"path":              c.Path,
-				"line":              c.Line,
-				"originalLine":      c.Line,
-				"diffSide":          c.Side,
-				"startLine":         c.StartLine,
-				"originalStartLine": c.StartLine,
-				"startDiffSide":     c.StartSide,
-				"comments": map[string]any{
-					"nodes": []map[string]any{
-						{
-							"databaseId": c.ID,
-							"body":       c.Body,
-							"createdAt":  c.CreatedAt,
-							"author":     map[string]any{"login": c.Author},
-						},
-					},
-				},
-			})
-		}
 		raw, _ := json.Marshal(map[string]any{
 			"data": map[string]any{
 				"repository": map[string]any{
 					"pullRequest": map[string]any{
 						"reviewThreads": map[string]any{
-							"nodes": threadNodes,
+							"nodes": buildDemoThreadNodes(list),
 						},
 					},
 				},
@@ -473,6 +693,268 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 				"rebaseMergeAllowed": true,
 				"pullRequests": map[string]any{
 					"nodes": nodes,
+				},
+			},
+		},
+	})
+	return Response{StatusCode: http.StatusOK, Body: raw}, nil
+}
+
+func buildDemoThreadNodes(list []PRComment) []map[string]any {
+	var order []string
+	grouped := make(map[string][]PRComment)
+	for _, c := range list {
+		thID := c.ThreadID
+		if thID == "" {
+			thID = fmt.Sprintf("PRRT_demo_%d", c.ID)
+		}
+		if _, ok := grouped[thID]; !ok {
+			order = append(order, thID)
+		}
+		grouped[thID] = append(grouped[thID], c)
+	}
+	nodes := make([]map[string]any, 0, len(order))
+	for _, thID := range order {
+		cs := grouped[thID]
+		first := cs[0]
+		commentNodes := make([]map[string]any, 0, len(cs))
+		for _, c := range cs {
+			commentNodes = append(commentNodes, map[string]any{
+				"fullDatabaseId": fmt.Sprintf("%d", c.ID),
+				"body":           c.Body,
+				"createdAt":      c.CreatedAt,
+				"author":         map[string]any{"login": c.Author},
+			})
+		}
+		nodes = append(nodes, map[string]any{
+			"id":                thID,
+			"isResolved":        first.Resolved,
+			"path":              first.Path,
+			"line":              first.Line,
+			"originalLine":      first.Line,
+			"diffSide":          first.Side,
+			"startLine":         first.StartLine,
+			"originalStartLine": first.StartLine,
+			"startDiffSide":     first.StartSide,
+			"comments": map[string]any{
+				"nodes": commentNodes,
+			},
+		})
+	}
+	return nodes
+}
+
+func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
+	d.mu.Lock()
+	var pr demoPRState
+	found := false
+	for _, candidate := range d.prs {
+		if candidate.number == prNum {
+			pr = candidate
+			found = true
+			break
+		}
+	}
+	comments := append([]PRComment(nil), d.comments[prNum]...)
+	timeline := append([]PRTimelineItem(nil), d.timeline[prNum]...)
+	viewed := make(map[string]string, len(d.viewedFiles[prNum]))
+	for k, v := range d.viewedFiles[prNum] {
+		viewed[k] = v
+	}
+	d.mu.Unlock()
+	if !found {
+		return Response{StatusCode: http.StatusNotFound}, fmt.Errorf("pull request #%d not found", prNum)
+	}
+
+	var labels []map[string]any
+	var assignees []map[string]any
+	var reviewRequests []map[string]any
+	var latestReviews []map[string]any
+	var linkedIssues []map[string]any
+	milestone := map[string]any{"title": "v2.4 Checkout"}
+
+	switch prNum {
+	case 15:
+		assignees = []map[string]any{{"login": "mira"}}
+		labels = []map[string]any{
+			{"name": "payments", "color": "0e8a16", "description": "Checkout payment methods"},
+			{"name": "enhancement", "color": "a2eeef", "description": "New user-facing feature"},
+		}
+		reviewRequests = []map[string]any{
+			{"requestedReviewer": map[string]any{"__typename": "User", "login": "tomas"}},
+		}
+		linkedIssues = []map[string]any{
+			{"number": 412, "title": "Support Apple Pay on mobile checkout", "state": "OPEN", "url": demoWebURL + "/issues/412"},
+		}
+	case 14:
+		assignees = []map[string]any{{"login": "mira"}}
+		labels = []map[string]any{{"name": "checkout", "color": "1d76db", "description": "Checkout flow"}}
+		latestReviews = []map[string]any{{"author": map[string]any{"login": "tomas"}, "state": "APPROVED"}}
+		linkedIssues = []map[string]any{
+			{"number": 398, "title": "Gift card balance redemption", "state": "CLOSED", "url": demoWebURL + "/issues/398"},
+		}
+	case 13:
+		assignees = []map[string]any{{"login": "tomas"}}
+		labels = []map[string]any{
+			{"name": "bug", "color": "d73a4a", "description": "Calculation fix"},
+			{"name": "needs-rebase", "color": "fbca04", "description": "Conflicts with main"},
+		}
+		latestReviews = []map[string]any{{"author": map[string]any{"login": "mira"}, "state": "CHANGES_REQUESTED"}}
+	default:
+		labels = []map[string]any{{"name": "maintenance", "color": "cfd3d7", "description": "Routine update"}}
+	}
+
+	var fileNodes []map[string]any
+	for path, state := range viewed {
+		fileNodes = append(fileNodes, map[string]any{"path": path, "viewerViewedState": state})
+	}
+
+	commitCheck := "PENDING"
+	if pr.merged || pr.number == 11 {
+		commitCheck = "SUCCESS"
+	} else if pr.number == 13 {
+		commitCheck = "FAILURE"
+	}
+	shortSHA := pr.headSHA
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	commitNodes := []map[string]any{
+		{
+			"commit": map[string]any{
+				"oid":               pr.headSHA,
+				"abbreviatedOid":    shortSHA,
+				"messageHeadline":   pr.title,
+				"committedDate":     pr.updatedAt,
+				"author":            map[string]any{"name": pr.author, "user": map[string]any{"login": pr.author}},
+				"statusCheckRollup": map[string]any{"state": commitCheck},
+			},
+		},
+	}
+
+	tlNodes := make([]map[string]any, 0, len(timeline))
+	for _, it := range timeline {
+		switch it.Kind {
+		case TimelineComment:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename":        "IssueComment",
+				"id":                it.ID,
+				"author":            map[string]any{"login": it.Actor},
+				"authorAssociation": it.ActorRole,
+				"body":              it.Body,
+				"createdAt":         it.CreatedAt,
+			})
+		case TimelineReview:
+			var rComments []map[string]any
+			for _, rc := range it.Comments {
+				rComments = append(rComments, map[string]any{
+					"fullDatabaseId":    fmt.Sprintf("%d", rc.ID),
+					"path":              rc.Path,
+					"line":              rc.Line,
+					"originalLine":      rc.Line,
+					"startLine":         rc.StartLine,
+					"originalStartLine": rc.StartLine,
+					"body":              rc.Body,
+					"createdAt":         rc.CreatedAt,
+					"author":            map[string]any{"login": rc.Author},
+				})
+			}
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename":        "PullRequestReview",
+				"id":                it.ID,
+				"author":            map[string]any{"login": it.Actor},
+				"authorAssociation": it.ActorRole,
+				"body":              it.Body,
+				"state":             it.State,
+				"createdAt":         it.CreatedAt,
+				"comments":          map[string]any{"nodes": rComments},
+			})
+		case TimelineCommit:
+			rollup := "PENDING"
+			switch it.State {
+			case "success":
+				rollup = "SUCCESS"
+			case "failure":
+				rollup = "FAILURE"
+			}
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "PullRequestCommit",
+				"commit": map[string]any{
+					"oid":               pr.headSHA,
+					"abbreviatedOid":    it.CommitSHA,
+					"messageHeadline":   it.CommitMsg,
+					"committedDate":     it.CreatedAt,
+					"author":            map[string]any{"name": it.Actor, "user": map[string]any{"login": it.Actor}},
+					"statusCheckRollup": map[string]any{"state": rollup},
+				},
+			})
+		case TimelineLabeled:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "LabeledEvent",
+				"actor":      map[string]any{"login": it.Actor},
+				"createdAt":  it.CreatedAt,
+				"label":      map[string]any{"name": it.LabelName, "color": it.LabelColor},
+			})
+		case TimelineReadyForReview:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "ReadyForReviewEvent",
+				"actor":      map[string]any{"login": it.Actor},
+				"createdAt":  it.CreatedAt,
+			})
+		case TimelineConvertedToDraft:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "ConvertToDraftEvent",
+				"actor":      map[string]any{"login": it.Actor},
+				"createdAt":  it.CreatedAt,
+			})
+		case TimelineMerged:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "MergedEvent",
+				"actor":      map[string]any{"login": it.Actor},
+				"createdAt":  it.CreatedAt,
+				"commit":     map[string]any{"abbreviatedOid": it.CommitSHA},
+			})
+		case TimelineClosed:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "ClosedEvent",
+				"actor":      map[string]any{"login": it.Actor},
+				"createdAt":  it.CreatedAt,
+			})
+		case TimelineReopened:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename": "ReopenedEvent",
+				"actor":      map[string]any{"login": it.Actor},
+				"createdAt":  it.CreatedAt,
+			})
+		case TimelineReviewRequested:
+			tlNodes = append(tlNodes, map[string]any{
+				"__typename":        "ReviewRequestedEvent",
+				"actor":             map[string]any{"login": it.Actor},
+				"createdAt":         it.CreatedAt,
+				"requestedReviewer": map[string]any{"__typename": "User", "login": it.TargetLogin},
+			})
+		}
+	}
+
+	raw, _ := json.Marshal(map[string]any{
+		"data": map[string]any{
+			"repository": map[string]any{
+				"pullRequest": map[string]any{
+					"id":                      fmt.Sprintf("PR_demo_%d", pr.number),
+					"number":                  pr.number,
+					"updatedAt":               pr.updatedAt,
+					"headRefOid":              pr.headSHA,
+					"authorAssociation":       "OWNER",
+					"assignees":               map[string]any{"nodes": assignees},
+					"labels":                  map[string]any{"nodes": labels},
+					"milestone":               milestone,
+					"closingIssuesReferences": map[string]any{"nodes": linkedIssues},
+					"reviewRequests":          map[string]any{"nodes": reviewRequests},
+					"latestReviews":           map[string]any{"nodes": latestReviews},
+					"commits":                 map[string]any{"nodes": commitNodes},
+					"files":                   map[string]any{"nodes": fileNodes},
+					"reviewThreads":           map[string]any{"nodes": buildDemoThreadNodes(comments)},
+					"timelineItems":           map[string]any{"nodes": tlNodes},
 				},
 			},
 		},

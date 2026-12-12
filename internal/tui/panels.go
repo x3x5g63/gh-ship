@@ -65,6 +65,11 @@ const (
 	HitOpenConflictModal
 	HitOpenRerunModal
 	HitToggleResolveThread
+	HitSelectPRTab
+	HitSelectPRCommit
+	HitOpenConvComment
+	HitOpenDraftModal
+	HitToggleFileViewed
 )
 
 // Hitbox maps a screen rectangle to an action and optional payload.
@@ -84,6 +89,8 @@ type LayoutRegions struct {
 	StepsRect     Rect
 	LogRect       Rect
 	LogBodyRect   Rect
+	ConvRect      Rect
+	CommitsRect   Rect
 	DiffFilesRect Rect
 	DiffBodyRect  Rect
 }
@@ -224,31 +231,41 @@ func (m *Model) renderTopBar(width int, hits *[]Hitbox) string {
 func (m *Model) renderCompactTabs(width int, hits *[]Hitbox) string {
 	type tabItem struct {
 		key, name, panel string
+		prTab            PRTab
+		active           bool
 	}
-	tabs := []tabItem{
-		{"1", "runs", "builds"},
-		{"2", "jobs", "jobs"},
-		{"3", "steps", "steps"},
-		{"4", "log", "log"},
-	}
+	var tabs []tabItem
 	if m.ctrl.View == app.ViewPRs {
 		tabs = []tabItem{
-			{"1", "prs", "builds"},
-			{"2", "files", "steps"},
-			{"3", "diff", "log"},
+			{"1", "prs", "builds", "", m.focusPanel == "builds"},
+			{"2", "conv", "log", PRTabConversation, m.focusPanel != "builds" && m.prTab == PRTabConversation},
+			{"3", "commits", "log", PRTabCommits, m.focusPanel != "builds" && m.prTab == PRTabCommits},
+			{"4", "files", "steps", PRTabFiles, m.focusPanel != "builds" && m.prTab == PRTabFiles},
+		}
+	} else {
+		tabs = []tabItem{
+			{"1", "runs", "builds", "", m.focusPanel == "builds"},
+			{"2", "jobs", "jobs", "", m.focusPanel == "jobs"},
+			{"3", "steps", "steps", "", m.focusPanel == "steps"},
+			{"4", "log", "log", "", m.focusPanel == "log"},
 		}
 	}
 	var sb strings.Builder
 	sb.WriteByte(' ')
 	x := 1
 	for _, t := range tabs {
-		lbl := RenderKeycap(t.key, t.name, m.focusPanel == t.panel)
+		lbl := RenderKeycap(t.key, t.name, t.active)
 		w := lipgloss.Width(lbl)
-		*hits = append(*hits, Hitbox{
+		hb := Hitbox{
 			Rect:   Rect{X: x, Y: 1, W: w, H: 1},
 			Action: HitFocusPanel,
 			StrVal: t.panel,
-		})
+		}
+		if t.prTab != "" {
+			hb.Action = HitSelectPRTab
+			hb.StrVal = string(t.prTab)
+		}
+		*hits = append(*hits, hb)
 		sb.WriteString(lbl)
 		sb.WriteString("  ")
 		x += w + 2

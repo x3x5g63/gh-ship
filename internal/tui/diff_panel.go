@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"path"
 	"strings"
 
 	"github.com/charmbracelet/lipgloss"
@@ -26,16 +27,69 @@ type diffVisualRow struct {
 	rendered string
 }
 
-// renderDiffFilesPanel renders the PR overview + changed files list on the left of the Diff view.
+type fileTreeRow struct {
+	isDir   bool
+	dirName string
+	fileIdx int
+	inDir   bool
+}
+
+func buildFileTreeRows(files []github.PRFile) []fileTreeRow {
+	rows := []fileTreeRow{{fileIdx: -1}}
+	type dirGroup struct {
+		dir     string
+		indices []int
+	}
+	var order []string
+	groups := make(map[string]*dirGroup)
+	for i, f := range files {
+		d := path.Dir(f.Filename)
+		if _, ok := groups[d]; !ok {
+			order = append(order, d)
+			groups[d] = &dirGroup{dir: d}
+		}
+		groups[d].indices = append(groups[d].indices, i)
+	}
+	for _, d := range order {
+		g := groups[d]
+		if d == "." {
+			for _, idx := range g.indices {
+				rows = append(rows, fileTreeRow{fileIdx: idx})
+			}
+			continue
+		}
+		rows = append(rows, fileTreeRow{isDir: true, dirName: d})
+		for _, idx := range g.indices {
+			rows = append(rows, fileTreeRow{fileIdx: idx, inDir: true})
+		}
+	}
+	return rows
+}
+
+// renderDiffFilesPanel renders the PR overview + directory-grouped changed files tree.
 // Index -1 represents the PR Description ("Overview"), and 0..N-1 represent PR files.
 func (m *Model) renderDiffFilesPanel(rect Rect, p github.PRPipeline, files []github.PRFile, hits *[]Hitbox) string {
 	innerW := max(10, rect.W-2)
 	innerH := max(1, rect.H-2)
 	c := m.ctrl
 
+	detail, hasDetail := c.PRDetail(p.PR.Number)
+	viewedCount := 0
+	if hasDetail {
+		for _, f := range files {
+			if detail.ViewedFiles[f.Filename] == "VIEWED" {
+				viewedCount++
+			}
+		}
+	}
+
 	corner := ""
 	if len(files) > 0 {
-		corner = fmt.Sprintf("%d files", len(files))
+		if hasDetail && len(detail.ViewedFiles) > 0 {
+			corner = fmt.Sprintf("%d/%d viewed", viewedCount, len(files))
+		} else {
+			corner = fmt.Sprintf("%d files", len(files))
+		}
 	}
 
 	if c.PRFilesLoading && len(files) == 0 {
@@ -49,54 +103,127 @@ func (m *Model) renderDiffFilesPanel(rect Rect, p github.PRPipeline, files []git
 		return RenderPanel("files", "", corner, ColorDim, rect.W, rect.H, m.focusPanel == "steps", nil, body)
 	}
 
-	// Build virtual item list: item 0 = Overview (-1), items 1..N = files[0..N-1].
-	totalItems := 1 + len(files)
-	selVisual := clampInt(m.diffFileIdx+1, 0, totalItems-1)
+	unresolvedByFile := make(map[string]int)
+	seenThread := make(map[string]bool)
+	for _, cm := range c.PRComments(p.PR.Number) {
+		if cm.Resolved || cm.Draft {
+			continue
+		}
+		if cm.ThreadID != "" {
+			if seenThread[cm.ThreadID] {
+				continue
+			}
+			seenThread[cm.ThreadID] = true
+		}
+		unresolvedByFile[cm.Path]++
+	}
+
+	treeRows := buildFileTreeRows(files)
+	selVisual := 0
+	for i, tr := range treeRows {
+		if !tr.isDir && tr.fileIdx == m.diffFileIdx {
+			selVisual = i
+			break
+		}
+	}
 	if selVisual < m.diffFilesScroll {
 		m.diffFilesScroll = selVisual
+		if selVisual > 0 && treeRows[selVisual-1].isDir {
+			m.diffFilesScroll = selVisual - 1
+		}
 	} else if selVisual >= m.diffFilesScroll+innerH {
 		m.diffFilesScroll = selVisual - innerH + 1
 	}
-	m.diffFilesScroll = clampInt(m.diffFilesScroll, 0, max(0, totalItems-innerH))
+	m.diffFilesScroll = clampInt(m.diffFilesScroll, 0, max(0, len(treeRows)-innerH))
 
 	var lines []string
-	endIdx := min(totalItems, m.diffFilesScroll+innerH)
+	endIdx := min(len(treeRows), m.diffFilesScroll+innerH)
 	for vi := m.diffFilesScroll; vi < endIdx; vi++ {
-		fileIdx := vi - 1
-		current := fileIdx == m.diffFileIdx
+		tr := treeRows[vi]
+		yRow := rect.Y + 1 + len(lines)
+		if tr.isDir {
+			lines = append(lines, " "+StyleDim.Render("▾ "+TruncateText(tr.dirName, max(4, innerW-4))))
+			continue
+		}
+
+		current := tr.fileIdx == m.diffFileIdx
 		marker := " "
 		if current {
 			marker = StyleAccentBd.Render("▎")
 		}
 
-		var row string
-		if fileIdx == -1 {
+		if tr.fileIdx == -1 {
 			lbl := "overview · description"
 			lblStyle := StyleText
 			if current {
 				lblStyle = StyleBold
 			}
-			row = marker + StyleInfo.Render("i") + " " + lblStyle.Render(TruncateText(lbl, innerW-4))
-		} else {
-			f := files[fileIdx]
-			glyph, gStyle := fileStatusGlyph(f.Status)
-			stat := fmt.Sprintf("+%d -%d", f.Additions, f.Deletions)
-			statStyled := StyleOK.Render(fmt.Sprintf("+%d", f.Additions)) + " " + StyleBad.Render(fmt.Sprintf("-%d", f.Deletions))
-			nameMax := max(4, innerW-lipgloss.Width(stat)-5)
-			nameTrunc := TruncateText(f.Filename, nameMax)
-			nStyle := StyleText
-			if current {
-				nStyle = StyleBold
-			}
-			gap := max(1, innerW-3-lipgloss.Width(nameTrunc)-lipgloss.Width(stat)-1)
-			row = marker + gStyle.Render(glyph) + " " + nStyle.Render(nameTrunc) + strings.Repeat(" ", gap) + statStyled
+			row := marker + StyleInfo.Render("i") + " " + lblStyle.Render(TruncateText(lbl, innerW-4))
+			lines = append(lines, row)
+			*hits = append(*hits, Hitbox{
+				Rect:   Rect{X: rect.X + 1, Y: yRow, W: innerW, H: 1},
+				Action: HitSelectDiffFile,
+				IntVal: -1,
+			})
+			continue
 		}
-		lines = append(lines, row)
-		*hits = append(*hits, Hitbox{
-			Rect:   Rect{X: rect.X + 1, Y: rect.Y + 1 + len(lines) - 1, W: innerW, H: 1},
-			Action: HitSelectDiffFile,
-			IntVal: int64(fileIdx),
-		})
+
+		f := files[tr.fileIdx]
+		viewed := hasDetail && detail.ViewedFiles[f.Filename] == "VIEWED"
+		cb := StyleDim.Render("○")
+		if viewed {
+			cb = StyleOK.Render("✓")
+		}
+		glyph, gStyle := fileStatusGlyph(f.Status)
+
+		cmBadge := ""
+		if cnt := unresolvedByFile[f.Filename]; cnt > 0 {
+			cmBadge = StyleInfo.Render(fmt.Sprintf(" 💬%d", cnt))
+		}
+		stat := fmt.Sprintf("+%d -%d", f.Additions, f.Deletions)
+		statStyled := StyleOK.Render(fmt.Sprintf("+%d", f.Additions)) + " " + StyleBad.Render(fmt.Sprintf("-%d", f.Deletions))
+		rightPart := cmBadge
+		if innerW >= 24 {
+			rightPart += " " + statStyled
+		} else if rightPart == "" {
+			rightPart = statStyled
+		}
+		rightW := lipgloss.Width(rightPart)
+
+		dispName := f.Filename
+		indent := ""
+		if tr.inDir {
+			dispName = path.Base(f.Filename)
+			indent = " "
+		}
+		prefixW := 1 + len(indent) + 4 // marker + indent + cb + space + glyph + space
+		nameMax := max(4, innerW-prefixW-rightW-1)
+		nameTrunc := TruncateText(dispName, nameMax)
+		nStyle := StyleText
+		if viewed && !current {
+			nStyle = StyleDim
+		}
+		if current {
+			nStyle = StyleBold
+		}
+		left := marker + indent + cb + " " + gStyle.Render(glyph) + " " + nStyle.Render(nameTrunc)
+		gap := max(1, innerW-lipgloss.Width(left)-rightW)
+		if lipgloss.Width(left)+rightW+1 > innerW && rightW > lipgloss.Width(cmBadge) {
+			_ = stat
+			rightPart = cmBadge
+			rightW = lipgloss.Width(rightPart)
+			nameMax = max(4, innerW-prefixW-rightW-1)
+			nameTrunc = TruncateText(dispName, nameMax)
+			left = marker + indent + cb + " " + gStyle.Render(glyph) + " " + nStyle.Render(nameTrunc)
+			gap = max(1, innerW-lipgloss.Width(left)-rightW)
+		}
+		lines = append(lines, left+strings.Repeat(" ", gap)+rightPart)
+
+		cbX := rect.X + 2 + len(indent)
+		*hits = append(*hits,
+			Hitbox{Rect: Rect{X: cbX, Y: yRow, W: 2, H: 1}, Action: HitToggleFileViewed, StrVal: f.Filename},
+			Hitbox{Rect: Rect{X: rect.X + 1, Y: yRow, W: innerW, H: 1}, Action: HitSelectDiffFile, IntVal: int64(tr.fileIdx)},
+		)
 	}
 	// Fallback hitbox so clicking empty area inside files panel focuses it.
 	*hits = append(*hits, Hitbox{Rect: rect, Action: HitFocusPanel, StrVal: "steps"})
@@ -199,10 +326,15 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 		action HitAction
 	}
 
+	_, hasTh := m.currentDiffThread(p, files)
 	if target, ok := m.diffSelectionTarget(p, files); ok && p.PR.State == "open" && !p.PR.Merged {
-		commentLbl := fmt.Sprintf("comment L%d", target.Line)
+		verb := "comment"
+		if hasTh {
+			verb = "reply"
+		}
+		commentLbl := fmt.Sprintf("%s L%d", verb, target.Line)
 		if target.StartLine > 0 && target.StartLine != target.Line {
-			commentLbl = fmt.Sprintf("comment L%d-%d", target.StartLine, target.Line)
+			commentLbl = fmt.Sprintf("%s L%d-%d", verb, target.StartLine, target.Line)
 		}
 		actionItems = append(actionItems,
 			struct {
@@ -224,6 +356,16 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 			text   string
 			action HitAction
 		}{RenderToggle("x", resLbl, th.Resolved, true), HitToggleResolveThread})
+	}
+	if m.diffFileIdx >= 0 && m.diffFileIdx < len(files) {
+		viewed := false
+		if d, hasD := c.PRDetail(p.PR.Number); hasD {
+			viewed = d.ViewedFiles[files[m.diffFileIdx].Filename] == "VIEWED"
+		}
+		actionItems = append(actionItems, struct {
+			text   string
+			action HitAction
+		}{RenderToggle("s", "viewed", viewed, true), HitToggleFileViewed})
 	}
 
 	if p.PR.State == "open" && !p.PR.Merged && (m.tall || len(m.draftComments[p.PR.Number]) > 0) {
@@ -289,21 +431,14 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 
 	viewH := max(1, innerH-1)
 	var vRows []diffVisualRow
-	var note, corner string
 
 	if m.diffFileIdx < 0 || m.diffFileIdx >= len(files) {
-		note = "overview"
-		if p.PR.ChangedFiles > 0 {
-			corner = fmt.Sprintf("+%d -%d", p.PR.Additions, p.PR.Deletions)
-		}
 		for _, l := range m.buildPROverviewLines(p, innerW) {
 			vRows = append(vRows, diffVisualRow{patchIdx: -1, rendered: l})
 		}
 		m.lastPatchLen = 0
 	} else {
 		f := files[m.diffFileIdx]
-		note = f.Filename
-		corner = fmt.Sprintf("+%d -%d", f.Additions, f.Deletions)
 		if c.PRFilesLoading {
 			vRows = []diffVisualRow{
 				{patchIdx: -1, rendered: ""},
@@ -333,7 +468,8 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 		}
 	}
 	*hits = append(*hits, Hitbox{Rect: rect, Action: HitFocusPanel, StrVal: "log"})
-	return RenderPanel("diff", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "log", nil, strings.Join(visible, "\n"))
+	detail, hasDetail := c.PRDetail(p.PR.Number)
+	return m.renderPRPanelWithTabs(rect, p, detail, hasDetail, m.focusPanel == "log", hits, strings.Join(visible, "\n"))
 }
 
 func (m *Model) buildPROverviewLines(p github.PRPipeline, width int) []string {
@@ -359,10 +495,8 @@ func (m *Model) buildPROverviewLines(p github.PRPipeline, width int) []string {
 		return lines
 	}
 	textW := max(10, width-2)
-	for _, raw := range strings.Split(strings.ReplaceAll(body, "\r", ""), "\n") {
-		for _, seg := range wrapPlain(raw, textW) {
-			lines = append(lines, " "+seg)
-		}
+	for _, seg := range RenderMarkdown(body, textW) {
+		lines = append(lines, " "+seg)
 	}
 	return lines
 }
@@ -477,7 +611,24 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 		}
 
 		if side, lineNum, ok := pl.CommentTarget(); ok {
+			seenThread := make(map[string]bool)
 			for _, cm := range commentsByLine[commentKey{side: side, line: lineNum}] {
+				cBody := strings.ReplaceAll(strings.TrimSpace(cm.Body), "\n", " ")
+				if cm.ThreadID != "" && seenThread[cm.ThreadID] {
+					replyLine := TruncateText(fmt.Sprintf("  ↳ @%s: %s", cm.Author, cBody), textW)
+					cStyle := StyleInfo
+					if cm.Resolved {
+						cStyle = StyleDim
+					}
+					rows = append(rows, diffVisualRow{
+						patchIdx: pi,
+						rendered: strings.Repeat(" ", gutterW) + cStyle.Render(replyLine),
+					})
+					continue
+				}
+				if cm.ThreadID != "" {
+					seenThread[cm.ThreadID] = true
+				}
 				lineTag := fmt.Sprintf("L%d", cm.Line)
 				if cm.StartLine > 0 && cm.StartLine != cm.Line {
 					lineTag = fmt.Sprintf("L%d-%d", cm.StartLine, cm.Line)
@@ -493,7 +644,6 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 				} else {
 					prefix = fmt.Sprintf("💬 @%s (%s): ", cm.Author, lineTag)
 				}
-				cBody := strings.ReplaceAll(strings.TrimSpace(cm.Body), "\n", " ")
 				lineText := TruncateText(prefix+cBody, textW)
 				rows = append(rows, diffVisualRow{
 					patchIdx: pi,

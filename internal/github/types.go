@@ -210,6 +210,89 @@ type PRPipeline struct {
 	WaitingPostMerge bool
 }
 
+// PRLabel represents a GitHub label attached to a pull request.
+type PRLabel struct {
+	Name        string
+	Color       string
+	Description string
+}
+
+// PRReviewer represents a reviewer on a pull request (requested or having submitted a review).
+type PRReviewer struct {
+	Login     string
+	State     string // APPROVED, CHANGES_REQUESTED, COMMENTED, DISMISSED, PENDING
+	Requested bool
+}
+
+// PRLinkedIssue represents an issue linked to/closed by a pull request.
+type PRLinkedIssue struct {
+	Number int
+	Title  string
+	State  string // OPEN, CLOSED
+	URL    string
+}
+
+// PRCommit represents a single commit belonging to a pull request.
+type PRCommit struct {
+	OID         string
+	ShortSHA    string
+	Message     string
+	Author      string
+	CommittedAt string
+	CheckState  string // success, failure, running, neutral, ""
+}
+
+// PRTimelineKind identifies the event type on a PR Conversation timeline.
+type PRTimelineKind string
+
+const (
+	TimelineComment          PRTimelineKind = "comment"
+	TimelineReview           PRTimelineKind = "review"
+	TimelineCommit           PRTimelineKind = "commit"
+	TimelineLabeled          PRTimelineKind = "labeled"
+	TimelineReadyForReview   PRTimelineKind = "ready_for_review"
+	TimelineConvertedToDraft PRTimelineKind = "converted_to_draft"
+	TimelineMerged           PRTimelineKind = "merged"
+	TimelineClosed           PRTimelineKind = "closed"
+	TimelineReopened         PRTimelineKind = "reopened"
+	TimelineReviewRequested  PRTimelineKind = "review_requested"
+)
+
+// PRTimelineItem represents one chronological entry on a PR Conversation timeline.
+type PRTimelineItem struct {
+	Kind        PRTimelineKind
+	ID          string
+	Actor       string
+	ActorRole   string // OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, etc.
+	Body        string
+	State       string // Review state or commit check state
+	CreatedAt   string
+	CommitSHA   string
+	CommitMsg   string
+	LabelName   string
+	LabelColor  string
+	TargetLogin string
+	Comments    []PRComment
+}
+
+// PRDetail holds full GitHub PR page metadata, timeline, commits, viewed states, and threads.
+type PRDetail struct {
+	Number            int
+	NodeID            string
+	UpdatedAt         string
+	HeadSHA           string
+	AuthorAssociation string
+	Reviewers         []PRReviewer
+	Assignees         []string
+	Labels            []PRLabel
+	Milestone         string
+	LinkedIssues      []PRLinkedIssue
+	Commits           []PRCommit
+	Timeline          []PRTimelineItem
+	ViewedFiles       map[string]string // path -> VIEWED, UNVIEWED, DISMISSED
+	Threads           []PRComment
+}
+
 // State maps GitHub Actions status and conclusion strings into Omaci's canonical state.
 func State(status, conclusion string) string {
 	if status == "in_progress" {

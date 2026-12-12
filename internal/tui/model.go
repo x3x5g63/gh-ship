@@ -57,6 +57,16 @@ type Model struct {
 	repoSelected int
 	repoScroll   int
 
+	prTab           PRTab
+	convScroll      int
+	lastConvRows    int
+	lastConvViewH   int
+	commitIdx       int
+	commitsScroll   int
+	convModalOpen   bool
+	convCommentBody string
+	draftModalOpen  bool
+
 	diffFileIdx         int
 	diffFilesScroll     int
 	diffScroll          int
@@ -73,7 +83,8 @@ type Model struct {
 
 	draftComments     map[int][]github.PRComment
 	inlineModalOpen   bool
-	inlineDraftMode   bool
+	inlineMode        InlineCommentMode
+	inlineReplyThread *github.PRComment
 	inlineCommentBody string
 	inlineTarget      github.PRComment
 
@@ -115,8 +126,9 @@ func NewModel(ctrl *app.Controller) *Model {
 	return &Model{
 		ctrl:          ctrl,
 		focusPanel:    "builds",
+		prTab:         PRTabConversation,
 		wrap:          true,
-		diffFileIdx:   -1,
+		diffFileIdx:   0,
 		diffAnchorIdx: -1,
 		draftComments: make(map[int][]github.PRComment),
 		logFollow:     true,
@@ -144,11 +156,44 @@ func (m *Model) exitTall() {
 	}
 }
 func (m *Model) resetPRDiffCursor() {
-	m.diffFileIdx = -1
+	m.convScroll = 0
+	m.commitIdx = 0
+	m.commitsScroll = 0
+	m.diffFileIdx = 0
 	m.diffFilesScroll = 0
 	m.diffScroll = 0
 	m.diffCursorIdx = 0
 	m.diffAnchorIdx = -1
+}
+
+func (m *Model) selectPRTab(tab PRTab) {
+	m.prTab = tab
+	switch tab {
+	case PRTabFiles:
+		if m.diffFileIdx < 0 {
+			m.diffFileIdx = 0
+		}
+		if m.focusPanel != "log" {
+			m.focusPanel = "steps"
+		}
+	default:
+		if m.focusPanel != "builds" {
+			m.focusPanel = "log"
+		}
+	}
+}
+
+func (m *Model) cyclePRTab(delta int) {
+	order := []PRTab{PRTabConversation, PRTabCommits, PRTabFiles}
+	idx := 0
+	for i, t := range order {
+		if t == m.prTab {
+			idx = i
+			break
+		}
+	}
+	next := (idx + delta + len(order)) % len(order)
+	m.selectPRTab(order[next])
 }
 
 func scheduleUITick() tea.Cmd {
@@ -236,6 +281,27 @@ func (m *Model) showToast(msg string) {
 	m.toastUntil = time.Now().Add(2200 * time.Millisecond)
 }
 
+func (m *Model) switchView() tea.Cmd {
+	var cmd tea.Cmd
+	if m.ctrl.View == app.ViewPRs && m.prTab == PRTabCommits {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			if d, okD := m.ctrl.PRDetail(p.PR.Number); okD && m.commitIdx >= 0 && m.commitIdx < len(d.Commits) {
+				cmd = m.ctrl.JumpToRunsForCommit(d.Commits[m.commitIdx].OID)
+			}
+		}
+	}
+	if cmd == nil {
+		cmd = m.ctrl.ToggleView()
+	}
+	m.buildsScroll = 0
+	m.focusPanel = "builds"
+	m.tall = false
+	m.preTallFocus = ""
+	m.resetPRDiffCursor()
+	m.syncLogReset()
+	return cmd
+}
+
 func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		m.ctrl.CleanupConflictSession()
@@ -253,6 +319,12 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 	if m.inlineModalOpen {
 		return m.handleInlineModalKey(msg)
+	}
+	if m.convModalOpen {
+		return m.handleConvModalKey(msg)
+	}
+	if m.draftModalOpen {
+		return m.handleDraftModalKey(msg)
 	}
 	if m.mergeModalOpen {
 		return m.handleMergeModalKey(msg)
@@ -294,32 +366,51 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case " ", "r", "ctrl+r":
 		return m, m.ctrl.Refresh()
 
-	// View & PR stage / diff / review / merge
+	// View & PR stage / tabs / diff / review / merge
 	case "v":
-		cmd := m.ctrl.ToggleView()
-		m.buildsScroll = 0
-		m.focusPanel = "builds"
-		m.tall = false
-		m.preTallFocus = ""
-		m.resetPRDiffCursor()
-		m.syncLogReset()
-		return m, cmd
+		return m, m.switchView()
+	case "[":
+		if m.ctrl.View == app.ViewPRs {
+			m.cyclePRTab(-1)
+			return m, nil
+		}
+	case "]":
+		if m.ctrl.View == app.ViewPRs {
+			m.cyclePRTab(1)
+			return m, nil
+		}
+	case "d":
+		if m.ctrl.View == app.ViewPRs {
+			m.selectPRTab(PRTabFiles)
+			return m, nil
+		}
 	case "t":
 		if m.ctrl.View == app.ViewPRs {
 			return m, m.ctrl.TogglePRStage()
 		}
 	case "i":
 		if m.ctrl.View == app.ViewPRs {
-			m.openInlineCommentModal()
+			if m.prTab == PRTabConversation {
+				m.openConvCommentModal()
+				return m, nil
+			}
+			if m.prTab == PRTabFiles {
+				m.openInlineCommentModal()
+				return m, nil
+			}
+		}
+	case "D":
+		if m.ctrl.View == app.ViewPRs {
+			m.openDraftModal()
 			return m, nil
 		}
 	case "V":
-		if m.ctrl.View == app.ViewPRs {
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
 			m.toggleDiffRange()
 			return m, nil
 		}
 	case "x":
-		if m.ctrl.View == app.ViewPRs {
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
 			return m, m.toggleResolveThreadAtCursor()
 		}
 	case "A":
@@ -343,8 +434,10 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "R":
-		m.openRerunModal()
-		return m, nil
+		if m.ctrl.View == app.ViewRuns {
+			m.openRerunModal()
+			return m, nil
+		}
 
 	// PR / Build navigation
 	case "j":
@@ -364,13 +457,17 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		return m.moveList(-1)
 
-	// Job / Diff panel navigation
+	// Job / Diff / PR tab panel navigation
 	case "l", "right", "tab":
 		if m.ctrl.View == app.ViewPRs {
-			switch m.focusPanel {
-			case "builds":
-				m.focusPanel = "steps"
-			default:
+			if m.prTab == PRTabFiles {
+				switch m.focusPanel {
+				case "builds":
+					m.focusPanel = "steps"
+				default:
+					m.focusPanel = "log"
+				}
+			} else {
 				m.focusPanel = "log"
 			}
 			return m, nil
@@ -381,10 +478,14 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return m, cmd
 	case "h", "left", "shift+tab":
 		if m.ctrl.View == app.ViewPRs {
-			switch m.focusPanel {
-			case "log":
-				m.focusPanel = "steps"
-			default:
+			if m.prTab == PRTabFiles {
+				switch m.focusPanel {
+				case "log":
+					m.focusPanel = "steps"
+				default:
+					m.focusPanel = "builds"
+				}
+			} else {
 				m.focusPanel = "builds"
 			}
 			return m, nil
@@ -397,13 +498,29 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	// Step / Diff file navigation
 	case "n":
 		if m.ctrl.View == app.ViewPRs {
-			m.moveDiffFile(1)
+			if m.prTab == PRTabCommits {
+				m.movePRCommit(1)
+			} else {
+				if m.prTab != PRTabFiles {
+					m.selectPRTab(PRTabFiles)
+				} else {
+					m.moveDiffFile(1)
+				}
+			}
 		} else {
 			m.moveStep(1)
 		}
 	case "p":
 		if m.ctrl.View == app.ViewPRs {
-			m.moveDiffFile(-1)
+			if m.prTab == PRTabCommits {
+				m.movePRCommit(-1)
+			} else {
+				if m.prTab != PRTabFiles {
+					m.selectPRTab(PRTabFiles)
+				} else {
+					m.moveDiffFile(-1)
+				}
+			}
 		} else {
 			m.moveStep(-1)
 		}
@@ -430,7 +547,21 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.copyFullLog()
 		}
 	case "enter":
-		if m.ctrl.View == app.ViewPRs && m.focusPanel == "steps" {
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabCommits && m.focusPanel != "builds" {
+			if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+				if d, okD := m.ctrl.PRDetail(p.PR.Number); okD && m.commitIdx >= 0 && m.commitIdx < len(d.Commits) {
+					cmd := m.ctrl.JumpToRunsForCommit(d.Commits[m.commitIdx].OID)
+					m.buildsScroll = 0
+					m.focusPanel = "builds"
+					m.tall = false
+					m.preTallFocus = ""
+					m.resetPRDiffCursor()
+					m.syncLogReset()
+					return m, cmd
+				}
+			}
+		}
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles && m.focusPanel == "steps" {
 			m.focusPanel = "log"
 			return m, nil
 		}
@@ -511,6 +642,9 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.syncLogReset()
 			return m, cmd
 		}
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
+			return m, m.toggleFileViewed("")
+		}
 
 	// Log / Diff scrolling
 	case "pgdown", "ctrl+d":
@@ -519,7 +653,14 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.scrollContentBy(-max(1, m.activeViewHeight()*9/10))
 	case "home":
 		if m.ctrl.View == app.ViewPRs {
-			m.diffScroll = 0
+			switch m.prTab {
+			case PRTabConversation:
+				m.convScroll = 0
+			case PRTabCommits:
+				m.commitIdx = 0
+			default:
+				m.diffScroll = 0
+			}
 		} else {
 			m.focusPanel = "log"
 			m.logFollow = false
@@ -528,7 +669,18 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "end":
 		if m.ctrl.View == app.ViewPRs {
-			m.diffScroll = max(0, m.lastDiffRows-m.lastDiffViewH)
+			switch m.prTab {
+			case PRTabConversation:
+				m.convScroll = max(0, m.lastConvRows-m.lastConvViewH)
+			case PRTabCommits:
+				if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+					if d, okD := m.ctrl.PRDetail(p.PR.Number); okD && len(d.Commits) > 0 {
+						m.commitIdx = len(d.Commits) - 1
+					}
+				}
+			default:
+				m.diffScroll = max(0, m.lastDiffRows-m.lastDiffViewH)
+			}
 		} else {
 			m.focusPanel = "log"
 			m.logFollow = true
@@ -541,18 +693,22 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.focusPanel = "builds"
 	case "2":
 		if m.ctrl.View == app.ViewPRs {
-			m.focusPanel = "steps"
+			m.selectPRTab(PRTabConversation)
+			m.focusPanel = "log"
 		} else {
 			m.focusPanel = "jobs"
 		}
 	case "3":
 		if m.ctrl.View == app.ViewPRs {
+			m.selectPRTab(PRTabCommits)
 			m.focusPanel = "log"
 		} else {
 			m.focusPanel = "steps"
 		}
 	case "4":
-		if m.ctrl.View == app.ViewRuns {
+		if m.ctrl.View == app.ViewPRs {
+			m.selectPRTab(PRTabFiles)
+		} else {
 			m.focusPanel = "log"
 		}
 	}
@@ -649,12 +805,14 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.reviewModalOpen || m.mergeModalOpen || m.updateModalOpen || m.inlineModalOpen || m.conflictModalOpen || m.rerunModalOpen {
+	if m.reviewModalOpen || m.mergeModalOpen || m.updateModalOpen || m.inlineModalOpen || m.convModalOpen || m.draftModalOpen || m.conflictModalOpen || m.rerunModalOpen {
 		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && !m.modalRect.Contains(msg.X, msg.Y) {
 			m.reviewModalOpen = false
 			m.mergeModalOpen = false
 			m.updateModalOpen = false
 			m.inlineModalOpen = false
+			m.convModalOpen = false
+			m.draftModalOpen = false
 			m.rerunModalOpen = false
 			if m.conflictModalOpen && m.ctrl.ConflictSession == nil && !m.ctrl.ConflictBusy {
 				m.conflictModalOpen = false
@@ -684,6 +842,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.jobsScroll = max(0, m.jobsScroll+delta)
 		case m.regions.StepsRect.Contains(msg.X, msg.Y):
 			m.stepsScroll = max(0, m.stepsScroll+delta)
+		case m.regions.ConvRect.Contains(msg.X, msg.Y):
+			m.scrollConvBy(delta)
 		case m.regions.DiffFilesRect.Contains(msg.X, msg.Y):
 			m.diffFilesScroll = max(0, m.diffFilesScroll+delta)
 		case m.regions.DiffBodyRect.Contains(msg.X, msg.Y):
@@ -709,14 +869,20 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.repoSelected = 0
 			return m, m.ctrl.FetchRepositories()
 		case HitToggleView:
-			cmd := m.ctrl.ToggleView()
-			m.buildsScroll = 0
-			m.focusPanel = "builds"
-			m.tall = false
-			m.preTallFocus = ""
-			m.resetPRDiffCursor()
-			m.syncLogReset()
-			return m, cmd
+			return m, m.switchView()
+		case HitSelectPRTab:
+			m.selectPRTab(PRTab(hb.StrVal))
+			return m, nil
+		case HitSelectPRCommit:
+			m.focusPanel = "log"
+			m.commitIdx = int(hb.IntVal)
+			return m, nil
+		case HitOpenConvComment:
+			m.openConvCommentModal()
+			return m, nil
+		case HitOpenDraftModal:
+			m.openDraftModal()
+			return m, nil
 		case HitSelectPR:
 			m.focusPanel = "builds"
 			cmd := m.ctrl.SelectPR(int(hb.IntVal))
@@ -756,6 +922,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		case HitToggleResolveThread:
 			return m, m.toggleResolveThreadAtCursor()
+		case HitToggleFileViewed:
+			return m, m.toggleFileViewed(hb.StrVal)
 		case HitSelectPRStage:
 			return m, m.ctrl.SelectPRStage(hb.StrVal)
 		case HitTogglePRStage:
@@ -929,13 +1097,22 @@ func (m *Model) moveList(delta int) (tea.Model, tea.Cmd) {
 	if m.ctrl.View == app.ViewPRs {
 		switch m.focusPanel {
 		case "steps":
-			m.moveDiffFile(delta)
-			return m, nil
+			if m.prTab == PRTabFiles {
+				m.moveDiffFile(delta)
+				return m, nil
+			}
 		case "log":
-			if m.diffFileIdx >= 0 {
-				m.moveDiffCursor(delta)
-			} else {
-				m.scrollDiffBy(delta)
+			switch m.prTab {
+			case PRTabConversation:
+				m.scrollConvBy(delta)
+			case PRTabCommits:
+				m.movePRCommit(delta)
+			default:
+				if m.diffFileIdx >= 0 {
+					m.moveDiffCursor(delta)
+				} else {
+					m.scrollDiffBy(delta)
+				}
 			}
 			return m, nil
 		}
@@ -951,6 +1128,19 @@ func (m *Model) moveList(delta int) (tea.Model, tea.Cmd) {
 	cmd := m.ctrl.MoveBuild(delta)
 	m.syncLogReset()
 	return m, cmd
+}
+
+func (m *Model) movePRCommit(delta int) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	d, okD := m.ctrl.PRDetail(p.PR.Number)
+	if !okD || len(d.Commits) == 0 {
+		return
+	}
+	m.focusPanel = "log"
+	m.commitIdx = clampInt(m.commitIdx+delta, 0, len(d.Commits)-1)
 }
 
 func (m *Model) moveDiffFile(delta int) {
@@ -1026,10 +1216,40 @@ func (m *Model) openInlineCommentModal() {
 		m.showToast("select a diff code line (+/- or context) to comment")
 		return
 	}
+	files, _ := m.ctrl.PRFiles(p.PR.Number)
+	var replyPtr *github.PRComment
+	mode := InlineModePost
+	if th, hasTh := m.currentDiffThread(p, files); hasTh && th.ThreadID != "" {
+		cp := th
+		replyPtr = &cp
+		mode = InlineModeReply
+	}
 	m.inlineModalOpen = true
-	m.inlineDraftMode = false
+	m.inlineMode = mode
+	m.inlineReplyThread = replyPtr
 	m.inlineCommentBody = ""
 	m.inlineTarget = target
+}
+
+func (m *Model) toggleFileViewed(filePath string) tea.Cmd {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return nil
+	}
+	files, _ := m.ctrl.PRFiles(p.PR.Number)
+	targetPath := filePath
+	if targetPath == "" {
+		if m.diffFileIdx < 0 || m.diffFileIdx >= len(files) {
+			m.showToast("select a changed file first")
+			return nil
+		}
+		targetPath = files[m.diffFileIdx].Filename
+	}
+	viewed := false
+	if d, hasD := m.ctrl.PRDetail(p.PR.Number); hasD {
+		viewed = d.ViewedFiles[targetPath] == "VIEWED"
+	}
+	return m.ctrl.ToggleFileViewed(p.PR.Number, targetPath, !viewed)
 }
 
 func (m *Model) toggleResolveThreadAtCursor() tea.Cmd {
@@ -1050,6 +1270,12 @@ func (m *Model) toggleResolveThreadAtCursor() tea.Cmd {
 	return m.ctrl.ToggleResolveReviewThread(p.PR.Number, th.ThreadID, !th.Resolved)
 }
 
+func (m *Model) scrollConvBy(delta int) {
+	m.focusPanel = "log"
+	maxScroll := max(0, m.lastConvRows-m.lastConvViewH)
+	m.convScroll = clampInt(m.convScroll+delta, 0, maxScroll)
+}
+
 func (m *Model) scrollDiffBy(delta int) {
 	m.focusPanel = "log"
 	maxScroll := max(0, m.lastDiffRows-m.lastDiffViewH)
@@ -1058,7 +1284,14 @@ func (m *Model) scrollDiffBy(delta int) {
 
 func (m *Model) scrollContentBy(delta int) {
 	if m.ctrl.View == app.ViewPRs {
-		m.scrollDiffBy(delta)
+		switch m.prTab {
+		case PRTabConversation:
+			m.scrollConvBy(delta)
+		case PRTabCommits:
+			m.movePRCommit(delta)
+		default:
+			m.scrollDiffBy(delta)
+		}
 		return
 	}
 	m.scrollLogBy(delta)
@@ -1066,9 +1299,87 @@ func (m *Model) scrollContentBy(delta int) {
 
 func (m *Model) activeViewHeight() int {
 	if m.ctrl.View == app.ViewPRs {
+		if m.prTab == PRTabConversation {
+			return m.lastConvViewH
+		}
 		return m.lastDiffViewH
 	}
 	return m.lastLogViewH
+}
+
+func (m *Model) openConvCommentModal() {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	if p.PR.State != "open" || p.PR.Merged {
+		m.showToast("cannot comment on a closed or merged PR")
+		return
+	}
+	m.convModalOpen = true
+	m.convCommentBody = ""
+}
+
+func (m *Model) handleConvModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.convModalOpen = false
+		return m, nil
+	}
+	switch msg.String() {
+	case "esc":
+		m.convModalOpen = false
+		return m, nil
+	case "enter":
+		body := strings.TrimSpace(m.convCommentBody)
+		if body == "" {
+			m.showToast("comment body cannot be empty")
+			return m, nil
+		}
+		m.convModalOpen = false
+		return m, m.ctrl.PostConversationComment(p.PR.Number, body)
+	case "backspace", "ctrl+h":
+		runes := []rune(m.convCommentBody)
+		if len(runes) > 0 {
+			m.convCommentBody = string(runes[:len(runes)-1])
+		}
+	case "ctrl+u":
+		m.convCommentBody = ""
+	default:
+		if len(msg.Runes) > 0 {
+			m.convCommentBody += string(msg.Runes)
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) openDraftModal() {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	if p.PR.State != "open" || p.PR.Merged {
+		m.showToast("cannot change draft state on a closed or merged PR")
+		return
+	}
+	m.draftModalOpen = true
+}
+
+func (m *Model) handleDraftModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.draftModalOpen = false
+		return m, nil
+	}
+	switch msg.String() {
+	case "esc", "n", "N":
+		m.draftModalOpen = false
+		return m, nil
+	case "enter", "y", "Y":
+		m.draftModalOpen = false
+		return m, m.ctrl.ToggleDraftState(p.PR.Number, !p.PR.Draft)
+	}
+	return m, nil
 }
 
 func (m *Model) openReviewModal() {
@@ -1180,12 +1491,32 @@ func (m *Model) handleInlineModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.inlineModalOpen = false
 		return m, nil
 	}
+	modes := []InlineCommentMode{InlineModePost, InlineModeDraft}
+	if m.inlineReplyThread != nil {
+		modes = []InlineCommentMode{InlineModeReply, InlineModePost, InlineModeDraft}
+	}
 	switch msg.String() {
 	case "esc":
 		m.inlineModalOpen = false
 		return m, nil
-	case "tab", "left", "right":
-		m.inlineDraftMode = !m.inlineDraftMode
+	case "tab", "right":
+		cur := 0
+		for i, md := range modes {
+			if md == m.inlineMode {
+				cur = i
+				break
+			}
+		}
+		m.inlineMode = modes[(cur+1)%len(modes)]
+	case "shift+tab", "left":
+		cur := 0
+		for i, md := range modes {
+			if md == m.inlineMode {
+				cur = i
+				break
+			}
+		}
+		m.inlineMode = modes[(cur-1+len(modes))%len(modes)]
 	case "enter":
 		body := strings.TrimSpace(m.inlineCommentBody)
 		if body == "" {
@@ -1200,7 +1531,10 @@ func (m *Model) handleInlineModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 		m.inlineModalOpen = false
 		m.diffAnchorIdx = -1
-		if m.inlineDraftMode {
+		if m.inlineMode == InlineModeReply && m.inlineReplyThread != nil {
+			return m, m.ctrl.ReplyToReviewThread(p.PR.Number, m.inlineReplyThread.ThreadID, body)
+		}
+		if m.inlineMode == InlineModeDraft {
 			cm.Draft = true
 			if m.draftComments == nil {
 				m.draftComments = make(map[int][]github.PRComment)
@@ -1617,7 +1951,23 @@ func (m *Model) View() string {
 	if m.inlineModalOpen {
 		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
 			m.hits = m.hits[:0]
-			view, mr := RenderInlineCommentModal(bg, p, m.inlineTarget, m.inlineCommentBody, m.inlineDraftMode, m.ctrl.PRMutating, w, h)
+			view, mr := RenderInlineCommentModal(bg, p, m.inlineTarget, m.inlineReplyThread, m.inlineCommentBody, m.inlineMode, m.ctrl.PRMutating, w, h)
+			m.modalRect = mr
+			return view
+		}
+	}
+	if m.convModalOpen {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			m.hits = m.hits[:0]
+			view, mr := RenderConversationCommentModal(bg, p, m.convCommentBody, m.ctrl.PRMutating, w, h)
+			m.modalRect = mr
+			return view
+		}
+	}
+	if m.draftModalOpen {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			m.hits = m.hits[:0]
+			view, mr := RenderDraftModal(bg, p, m.ctrl.PRMutating, w, h)
 			m.modalRect = mr
 			return view
 		}
@@ -1740,10 +2090,22 @@ func (m *Model) renderMainView(w, h int) string {
 		} else if m.tall {
 			if m.ctrl.View == app.ViewPRs {
 				p, _ := m.ctrl.SelectedPRPipeline()
-				files, _ := m.ctrl.PRFiles(p.PR.Number)
-				diffRect := Rect{X: buildsW, Y: y, W: rightW, H: remH}
-				m.regions.DiffBodyRect = diffRect
-				rightCol = m.renderDiffBodyPanel(diffRect, p, files, &m.hits)
+				detail, hasDetail := m.ctrl.PRDetail(p.PR.Number)
+				switch m.prTab {
+				case PRTabCommits:
+					cr := Rect{X: buildsW, Y: y, W: rightW, H: remH}
+					m.regions.CommitsRect = cr
+					rightCol = m.renderPRCommitsPanel(cr, p, detail, hasDetail, &m.hits)
+				case PRTabFiles:
+					files, _ := m.ctrl.PRFiles(p.PR.Number)
+					diffRect := Rect{X: buildsW, Y: y, W: rightW, H: remH}
+					m.regions.DiffBodyRect = diffRect
+					rightCol = m.renderDiffBodyPanel(diffRect, p, files, &m.hits)
+				default:
+					cr := Rect{X: buildsW, Y: y, W: rightW, H: remH}
+					m.regions.ConvRect = cr
+					rightCol = m.renderPRConversationPanel(cr, p, detail, hasDetail, true, &m.hits)
+				}
 			} else {
 				logRect := Rect{X: buildsW, Y: y, W: rightW, H: remH}
 				m.regions.LogRect = logRect
@@ -1751,23 +2113,36 @@ func (m *Model) renderMainView(w, h int) string {
 			}
 		} else if m.ctrl.View == app.ViewPRs {
 			p, _ := m.ctrl.SelectedPRPipeline()
-			files, _ := m.ctrl.PRFiles(p.PR.Number)
+			detail, hasDetail := m.ctrl.PRDetail(p.PR.Number)
 			prH := 5
 			bottomH := max(6, remH-prH)
 			prRect := Rect{X: buildsW, Y: y, W: rightW, H: prH}
 			m.regions.BuildRect = prRect
 			prView := renderSummary(prRect)
 
-			filesW := clampInt(int(float64(rightW)*0.29), 24, 38)
-			diffW := rightW - filesW
 			botY := y + prH
-			filesRect := Rect{X: buildsW, Y: botY, W: filesW, H: bottomH}
-			diffRect := Rect{X: buildsW + filesW, Y: botY, W: diffW, H: bottomH}
-			m.regions.DiffFilesRect = filesRect
-			m.regions.DiffBodyRect = diffRect
-			filesView := m.renderDiffFilesPanel(filesRect, p, files, &m.hits)
-			diffView := m.renderDiffBodyPanel(diffRect, p, files, &m.hits)
-			botView := lipgloss.JoinHorizontal(lipgloss.Top, filesView, diffView)
+			var botView string
+			switch m.prTab {
+			case PRTabCommits:
+				cr := Rect{X: buildsW, Y: botY, W: rightW, H: bottomH}
+				m.regions.CommitsRect = cr
+				botView = m.renderPRCommitsPanel(cr, p, detail, hasDetail, &m.hits)
+			case PRTabFiles:
+				files, _ := m.ctrl.PRFiles(p.PR.Number)
+				filesW := clampInt(int(float64(rightW)*0.29), 24, 38)
+				diffW := rightW - filesW
+				filesRect := Rect{X: buildsW, Y: botY, W: filesW, H: bottomH}
+				diffRect := Rect{X: buildsW + filesW, Y: botY, W: diffW, H: bottomH}
+				m.regions.DiffFilesRect = filesRect
+				m.regions.DiffBodyRect = diffRect
+				filesView := m.renderDiffFilesPanel(filesRect, p, files, &m.hits)
+				diffView := m.renderDiffBodyPanel(diffRect, p, files, &m.hits)
+				botView = lipgloss.JoinHorizontal(lipgloss.Top, filesView, diffView)
+			default:
+				convRect := Rect{X: buildsW, Y: botY, W: rightW, H: bottomH}
+				m.regions.ConvRect = convRect
+				botView = m.renderPRConversationPanel(convRect, p, detail, hasDetail, true, &m.hits)
+			}
 			rightCol = lipgloss.JoinVertical(lipgloss.Left, prView, botView)
 		} else {
 			buildH := 6
@@ -1820,22 +2195,34 @@ func (m *Model) renderMainView(w, h int) string {
 		// Compact / narrow mode: build summary (unless tall) + focused pane.
 		var pane string
 		if m.ctrl.View == app.ViewPRs {
-			if m.tall || m.focusPanel == "log" {
-				p, _ := m.ctrl.SelectedPRPipeline()
-				files, _ := m.ctrl.PRFiles(p.PR.Number)
-				dr := Rect{X: 0, Y: y, W: w, H: remH}
-				m.regions.DiffBodyRect = dr
-				pane = m.renderDiffBodyPanel(dr, p, files, &m.hits)
-			} else if m.focusPanel == "steps" {
-				p, _ := m.ctrl.SelectedPRPipeline()
-				files, _ := m.ctrl.PRFiles(p.PR.Number)
-				fr := Rect{X: 0, Y: y, W: w, H: remH}
-				m.regions.DiffFilesRect = fr
-				pane = m.renderDiffFilesPanel(fr, p, files, &m.hits)
-			} else {
+			if !hasSummary || (!m.tall && m.focusPanel == "builds") {
 				r := Rect{X: 0, Y: y, W: w, H: remH}
 				m.regions.BuildsRect = r
 				pane = renderLeft(r)
+			} else {
+				p, _ := m.ctrl.SelectedPRPipeline()
+				detail, hasDetail := m.ctrl.PRDetail(p.PR.Number)
+				switch m.prTab {
+				case PRTabCommits:
+					cr := Rect{X: 0, Y: y, W: w, H: remH}
+					m.regions.CommitsRect = cr
+					pane = m.renderPRCommitsPanel(cr, p, detail, hasDetail, &m.hits)
+				case PRTabFiles:
+					files, _ := m.ctrl.PRFiles(p.PR.Number)
+					if m.tall || m.focusPanel == "log" {
+						dr := Rect{X: 0, Y: y, W: w, H: remH}
+						m.regions.DiffBodyRect = dr
+						pane = m.renderDiffBodyPanel(dr, p, files, &m.hits)
+					} else {
+						fr := Rect{X: 0, Y: y, W: w, H: remH}
+						m.regions.DiffFilesRect = fr
+						pane = m.renderDiffFilesPanel(fr, p, files, &m.hits)
+					}
+				default:
+					cr := Rect{X: 0, Y: y, W: w, H: remH}
+					m.regions.ConvRect = cr
+					pane = m.renderPRConversationPanel(cr, p, detail, hasDetail, true, &m.hits)
+				}
 			}
 		} else if m.tall || m.focusPanel == "log" {
 			logRect := Rect{X: 0, Y: y, W: w, H: remH}

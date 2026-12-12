@@ -108,6 +108,12 @@ type cachedPRFiles struct {
 	files   []github.PRFile
 }
 
+type cachedPRDetail struct {
+	updatedAt string
+	headSHA   string
+	detail    github.PRDetail
+}
+
 type stepLogCache struct {
 	lines    map[int][]github.LogLine
 	inFlight map[int]bool
@@ -177,18 +183,22 @@ type Controller struct {
 	CurrentUser    string
 	userFetched    bool
 
-	prFiles           map[int]cachedPRFiles
-	prFilesLoadingKey string
-	prComments        map[int][]github.PRComment
-	PRFilesLoading    bool
-	PRFilesError      string
-	PRMutating        bool
-	Rerunning         bool
-	ConflictSession   *gitworktree.Session
-	ConflictBusy      bool
-	ConflictError     string
-	worktree          gitworktree.Manager
-	pendingToast      string
+	prFiles            map[int]cachedPRFiles
+	prFilesLoadingKey  string
+	prDetails          map[int]cachedPRDetail
+	prDetailLoadingKey string
+	prComments         map[int][]github.PRComment
+	PRFilesLoading     bool
+	PRFilesError       string
+	PRDetailLoading    bool
+	PRDetailError      string
+	PRMutating         bool
+	Rerunning          bool
+	ConflictSession    *gitworktree.Session
+	ConflictBusy       bool
+	ConflictError      string
+	worktree           gitworktree.Manager
+	pendingToast       string
 
 	PROpenOnly    bool
 	PRRunningOnly bool
@@ -286,6 +296,7 @@ func NewController(client APIClient, opts Options) *Controller {
 		prExtraRuns:  make(map[string][]github.Run),
 		prShaFetched: make(map[string]bool),
 		prFiles:      make(map[int]cachedPRFiles),
+		prDetails:    make(map[int]cachedPRDetail),
 		prComments:   make(map[int][]github.PRComment),
 		prevPRMerged: make(map[int]bool),
 	}
@@ -486,6 +497,15 @@ type prFilesMsg struct {
 	err     error
 }
 
+type prDetailMsg struct {
+	repo      string
+	prNum     int
+	updatedAt string
+	headSHA   string
+	detail    github.PRDetail
+	err       error
+}
+
 type prCommentsMsg struct {
 	repo     string
 	prNum    int
@@ -501,6 +521,15 @@ type prThreadToggledMsg struct {
 	err      error
 }
 
+type prFileViewedMsg struct {
+	repo   string
+	prNum  int
+	path   string
+	viewed bool
+	toast  string
+	err    error
+}
+
 type prMutationMsg struct {
 	repo            string
 	prNum           int
@@ -508,6 +537,7 @@ type prMutationMsg struct {
 	merged          bool
 	clearDrafts     bool
 	refreshComments bool
+	refreshDetail   bool
 	err             error
 }
 
@@ -596,6 +626,28 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 		c.prFiles[m.prNum] = cachedPRFiles{headSHA: m.headSHA, files: m.files}
 		return nil, true
 
+	case prDetailMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.PRDetailLoading = false
+		c.prDetailLoadingKey = ""
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.PRDetailError = m.err.Error()
+			return nil, true
+		}
+		c.PRDetailError = ""
+		c.prDetails[m.prNum] = cachedPRDetail{
+			updatedAt: m.updatedAt,
+			headSHA:   m.headSHA,
+			detail:    m.detail,
+		}
+		if len(m.detail.Threads) > 0 {
+			c.prComments[m.prNum] = github.MergeCommentThreads(c.prComments[m.prNum], m.detail.Threads)
+		}
+		return nil, true
+
 	case prCommentsMsg:
 		c.inFlight = max(0, c.inFlight-1)
 		if m.repo == c.Repo {
@@ -624,7 +676,34 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			}
 			c.prComments[m.prNum] = list
 		}
-		return c.fetchPRComments(m.prNum), true
+		delete(c.prDetails, m.prNum)
+		return tea.Batch(c.fetchPRComments(m.prNum), c.FetchPRDetail(m.prNum)), true
+
+	case prFileViewedMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.PRMutating = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.Error = m.err.Error()
+			c.pendingToast = "action failed: " + m.err.Error()
+			return nil, true
+		}
+		c.Error = ""
+		c.pendingToast = m.toast
+		if cached, ok := c.prDetails[m.prNum]; ok {
+			if cached.detail.ViewedFiles == nil {
+				cached.detail.ViewedFiles = make(map[string]string)
+			}
+			if m.viewed {
+				cached.detail.ViewedFiles[m.path] = "VIEWED"
+			} else {
+				cached.detail.ViewedFiles[m.path] = "UNVIEWED"
+			}
+			c.prDetails[m.prNum] = cached
+		}
+		return nil, true
 
 	case prMutationMsg:
 		c.inFlight = max(0, c.inFlight-1)
@@ -646,6 +725,10 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 		cmds := []tea.Cmd{c.Refresh()}
 		if m.refreshComments {
 			cmds = append(cmds, c.fetchPRComments(m.prNum))
+		}
+		if m.refreshDetail {
+			delete(c.prDetails, m.prNum)
+			cmds = append(cmds, c.FetchPRDetail(m.prNum))
 		}
 		return tea.Batch(cmds...), true
 

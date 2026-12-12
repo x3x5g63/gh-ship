@@ -50,39 +50,78 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	// Default view is PRs with two-stage switcher and always-on Overview/Files/Diff (no jobs/steps/log monitoring).
+	// Default view is PRs on Conversation tab with tabs embedded in top border (no [d] files button or details sidebar).
 	prView := m.View()
-	for _, want := range []string{"gh-ship", "acme/storefront", "prs", "PR Checks", "Post-Merge", "files", "diff", "Apple Pay express checkout"} {
+	for _, want := range []string{"gh-ship", "acme/storefront", "prs", "PR Checks", "Post-Merge", "Conversation", "Commits", "Files changed", "reviewers:", "v2.4 Checkout", "#412", "Testing notes"} {
 		if !strings.Contains(prView, want) {
-			t.Fatalf("default PR view missing %q:\n%s", want, prView)
+			t.Fatalf("default PR Conversation view missing %q:\n%s", want, prView)
 		}
 	}
-	for _, unwanted := range []string{"earlier builds", "before, main"} {
+	for _, unwanted := range []string{"earlier builds", "before, main", "┌─ details", "[d] files"} {
 		if strings.Contains(prView, unwanted) {
-			t.Fatalf("default PR view should not contain monitoring metric %q:\n%s", unwanted, prView)
+			t.Fatalf("default PR view should not contain %q:\n%s", unwanted, prView)
 		}
+	}
+	tabsInBorder := false
+	for _, line := range strings.Split(prView, "\n") {
+		if strings.Contains(line, "┌─") && strings.Contains(line, "Conversation") && strings.Contains(line, "Commits") && strings.Contains(line, "Files changed") {
+			tabsInBorder = true
+			break
+		}
+	}
+	if !tabsInBorder {
+		t.Fatalf("expected Conversation/Commits/Files changed embedded in panel top border:\n%s", prView)
 	}
 
-	// Navigate files via 'n' and back to Overview via 'p', open Review ('A') & Merge ('M') modals.
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
-	diffView := m.View()
-	if m.diffFileIdx != 0 || !strings.Contains(diffView, "apple_pay_controller.js") {
-		t.Fatalf("expected file 0 diff on 'n', got idx=%d:\n%s", m.diffFileIdx, diffView)
+	// Switch to Commits tab via ']', verify commit list, then jump to Files changed via ']'.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	commitsView := m.View()
+	if m.prTab != PRTabCommits || !strings.Contains(commitsView, "9a2d5ef") || !strings.Contains(commitsView, "view runs") {
+		t.Fatalf("expected Commits tab on ']':\n%s", commitsView)
 	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{']'}})
+	filesTabView := m.View()
+	if m.prTab != PRTabFiles || !strings.Contains(filesTabView, "apple_pay_controller.js") || !strings.Contains(filesTabView, "files") {
+		t.Fatalf("expected Files changed tab on second ']':\n%s", filesTabView)
+	}
+
+	// Navigate files via 'p' back to Overview (-1), and back to file 0 via 'n'.
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'p'}})
 	overviewView := m.View()
-	if m.diffFileIdx != -1 || !strings.Contains(overviewView, "Apple Pay express checkout") {
+	if m.diffFileIdx != -1 || !strings.Contains(overviewView, "Highlights") {
 		t.Fatalf("expected PR overview description on 'p', got idx=%d:\n%s", m.diffFileIdx, overviewView)
 	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	if m.diffFileIdx != 0 {
+		t.Fatalf("expected file 0 on 'n', got idx=%d", m.diffFileIdx)
+	}
 
-	// Tall diff mode via 'z' in PRs view.
+	// Switch back to Conversation tab via '[', test Conversation comment [i] and Draft [D] modals.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'['}})
+	if m.prTab != PRTabConversation {
+		t.Fatalf("expected Conversation tab after two '[' presses, got %q", m.prTab)
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	if !m.convModalOpen || !strings.Contains(m.View(), "comment #15") {
+		t.Fatalf("expected Conversation comment modal on 'i' in Conversation tab")
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'D'}})
+	if !m.draftModalOpen || !strings.Contains(m.View(), "draft #15") {
+		t.Fatalf("expected Draft confirmation modal on 'D'")
+	}
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
+
+	// Tall mode via 'z' in PRs view.
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'z'}})
 	if !m.tall || !strings.Contains(m.View(), "show pr") {
-		t.Fatalf("expected tall diff mode with 'show pr' button on 'z'")
+		t.Fatalf("expected tall mode with 'show pr' button on 'z'")
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 	if m.tall {
-		t.Fatal("expected Esc to exit tall diff mode")
+		t.Fatal("expected Esc to exit tall mode")
 	}
 
 	// Monitoring-only shortcuts (w, b, e, y, C) should not mutate state in PRs view.
@@ -106,11 +145,11 @@ func TestModelWideAndNarrowViewsAndNavigation(t *testing.T) {
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyEsc})
 
-	// Narrow terminal in PRs view shows 3 compact tabs ([1] prs, [2] files, [3] diff).
+	// Narrow terminal in PRs view shows 4 compact tabs ([1] prs, [2] conv, [3] commits, [4] files).
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 78, Height: 22})
 	narrowPR := m.View()
-	if !strings.Contains(narrowPR, "[1]") || !strings.Contains(narrowPR, "[2]") || !strings.Contains(narrowPR, "[3]") || strings.Contains(narrowPR, "[4]") {
-		t.Fatalf("expected 3 compact tabs in narrow prs mode:\n%s", narrowPR)
+	if !strings.Contains(narrowPR, "[1]") || !strings.Contains(narrowPR, "[2]") || !strings.Contains(narrowPR, "[3]") || !strings.Contains(narrowPR, "[4]") {
+		t.Fatalf("expected 4 compact tabs in narrow prs mode:\n%s", narrowPR)
 	}
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 
@@ -197,17 +236,10 @@ func TestDiffNavigationAndInlineComments(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, ctrl.Init())
 
-	// Default PRs view starts with Overview (-1); press Right to focus 'files' ("steps") and Down to select file 0.
-	if m.diffFileIdx != -1 {
-		t.Fatalf("expected initial diffFileIdx=-1 (overview), got %d", m.diffFileIdx)
-	}
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
-	if m.focusPanel != "steps" {
-		t.Fatalf("expected Right from prs list to focus files (steps), got %q", m.focusPanel)
-	}
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyDown})
-	if m.diffFileIdx != 0 || ctrl.SelectedPR != 15 {
-		t.Fatalf("expected Down in files panel to move diffFileIdx to 0 on PR #15, got idx=%d pr=#%d", m.diffFileIdx, ctrl.SelectedPR)
+	// Jump to Files changed tab via 'd' (focuses 'files' ("steps") with file 0 selected).
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
+	if m.prTab != PRTabFiles || m.focusPanel != "steps" || m.diffFileIdx != 0 || ctrl.SelectedPR != 15 {
+		t.Fatalf("expected Files changed tab focused on files (idx=0) on PR #15, got tab=%q focus=%q idx=%d pr=#%d", m.prTab, m.focusPanel, m.diffFileIdx, ctrl.SelectedPR)
 	}
 
 	// Arrow Down / j selects next file in 'files' panel without changing SelectedPR.
@@ -326,14 +358,14 @@ func TestConflictResolutionModalFlow(t *testing.T) {
 	}
 }
 
-func TestRerunModalInPRsAndRunsViews(t *testing.T) {
+func TestRerunModalInRunsViewOnly(t *testing.T) {
 	demo := github.NewDemoClient(time.Now())
 	ctrl := app.NewController(demo, app.Options{Repo: "acme/storefront", Demo: true, NoNotify: true, DisablePoll: true})
 	m := NewModel(ctrl)
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	// In PRs view, select failing PR #13: verify narrower prs column and [t]/[v]/[R] on one line, then open [R] modal.
+	// In PRs view, select failing PR #13: verify narrower prs column, no [R] rerun button, and 'R' is a no-op.
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
@@ -342,28 +374,12 @@ func TestRerunModalInPRsAndRunsViews(t *testing.T) {
 	if m.regions.BuildsRect.W > 34 {
 		t.Fatalf("expected narrower prs column width <= 34, got %d", m.regions.BuildsRect.W)
 	}
-	foundSameLine := false
-	for _, line := range strings.Split(pr13View, "\n") {
-		if strings.Contains(line, "PR Checks") && strings.Contains(line, "stage") && strings.Contains(line, "runs") && strings.Contains(line, "rerun") {
-			foundSameLine = true
-			break
-		}
-	}
-	if !foundSameLine {
-		t.Fatalf("expected [t] stage, [v] runs, and [R] rerun on the same row:\n%s", pr13View)
+	if strings.Contains(pr13View, "[R] rerun") {
+		t.Fatalf("expected [R] rerun removed from PRs view:\n%s", pr13View)
 	}
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'R'}})
-	rerunView := m.View()
-	if !m.rerunModalOpen || !strings.Contains(rerunView, "rerun #13") || !strings.Contains(rerunView, "Rerun failed jobs") || !strings.Contains(rerunView, "Rerun all jobs") {
-		t.Fatalf("expected rerun confirmation modal in PRs view:\n%s", rerunView)
-	}
-	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
-	drainModelCmds(t, m, cmd)
 	if m.rerunModalOpen {
-		t.Fatal("expected rerun modal closed after confirmation")
-	}
-	if p13, _ := ctrl.SelectedPRPipeline(); !github.IsActive(p13.Checks.State) {
-		t.Fatalf("expected PR #13 checks running after rerun confirm, got %q", p13.Checks.State)
+		t.Fatal("expected 'R' not to open rerun modal in PRs view")
 	}
 
 	// Switch to Runs view ('v'), advance to failed build, open [R] modal, switch to 'Rerun all jobs', confirm with 'y'.
@@ -417,12 +433,12 @@ func TestDiffResolveAndUnresolveThread(t *testing.T) {
 	_, _ = m.Update(tea.WindowSizeMsg{Width: 140, Height: 40})
 	drainModelCmds(t, m, m.Init())
 
-	// Select PR #13 (has pre-seeded inline comment L14-16 on order_total.rb) and jump to file 0 via 'n'.
+	// Select PR #13 (has pre-seeded inline comment L14-16 on order_total.rb) and jump to Files changed via 'd'.
 	_, cmd := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
 	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	drainModelCmds(t, m, cmd)
-	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'n'}})
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'d'}})
 
 	// Move cursor into diff panel and down to line 14..16 where the thread sits.
 	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRight})
@@ -430,8 +446,32 @@ func TestDiffResolveAndUnresolveThread(t *testing.T) {
 		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	}
 	before := m.View()
-	if !strings.Contains(before, "💬") || !strings.Contains(before, "resolve") {
-		t.Fatalf("expected unresolved 💬 comment and [x] resolve button:\n%s", before)
+	if !strings.Contains(before, "💬") || !strings.Contains(before, "resolve") || !strings.Contains(before, "▾ app/models") {
+		t.Fatalf("expected directory header, unresolved 💬 comment, and [x] resolve button:\n%s", before)
+	}
+
+	// Press 's' to mark order_total.rb as VIEWED, updating corner to 1/2 viewed.
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'s'}})
+	drainModelCmds(t, m, cmd)
+	afterViewed := m.View()
+	if !strings.Contains(afterViewed, "1/2 viewed") {
+		t.Fatalf("expected 1/2 viewed after pressing 's':\n%s", afterViewed)
+	}
+
+	// Press 'i' on the commented line to open reply-to-thread modal and post a reply.
+	_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'i'}})
+	replyModal := m.View()
+	if !m.inlineModalOpen || m.inlineMode != InlineModeReply || !strings.Contains(replyModal, "reply to thread") {
+		t.Fatalf("expected reply-to-thread modal on 'i':\n%s", replyModal)
+	}
+	for _, r := range "subtotal only" {
+		_, _ = m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{r}})
+	}
+	_, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	drainModelCmds(t, m, cmd)
+	afterReply := m.View()
+	if !strings.Contains(afterReply, "↳ @mira: subtotal only") {
+		t.Fatalf("expected nested thread reply rendered on diff:\n%s", afterReply)
 	}
 
 	// Press 'x' to resolve the review thread.

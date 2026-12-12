@@ -19,14 +19,15 @@ Built around a `btop` / `lazygit`-inspired multi-panel interface, `gh-ship` clea
     (`merge_commit_sha` default-branch deployments + `pull_request(closed)` cleanup workflows).
   - Automatically hands off to **Post-Merge** when a tracked open PR transitions to `merged`; press `[t]` (or click stage pills) to switch stages, or `[v]`
     (or click `[v] runs`) to jump straight into the `runs` view focused on that stage's commit.
-  - Bottom-right panels always display the PR **Overview & Changed Files (`files` + `diff`)** directly—starting on `overview · description`—so you can jump
-    through files (`n`/`p`), move line-by-line, anchor a multi-line range (`V`), add inline comments (`i`, immediate or `[A]` review draft), and toggle GraphQL
-    **Resolve / Unresolve** (`x`) without toggling a separate mode.
+  - Bottom-right workspace is organized into GitHub PR-style tabs (**`Conversation`**, **`Commits`**, **`Files changed`**; switch via `[`/`]` or `[d]`):
+    - **`Conversation`** (default): renders Markdown descriptions & comments (tables, code blocks, quotes, lists), inline metadata summary (`Reviewers`, `Labels`, `Milestone`, linked issues), chronological timeline events, bottom Checks/Merge readiness box, PR-level commenting (`[i]`), and Draft ↔ Ready toggling (`[D]`).
+    - **`Commits`**: lists PR commits with CI check badges and lets you press `[v]` or `Enter` to inspect any commit in `runs`.
+    - **`Files changed`**: renders a directory-grouped file tree with unresolved comment badges (`💬`) and synced GitHub `VIEWED` checkboxes (`[s]` / click `✓`), Unified Diff, multi-line range selection (`V`), inline comments & thread replies (`i`, immediate, reply, or `[A]` draft), and GraphQL **Resolve / Unresolve** (`x`).
 - **Reviews, Updates, Safe Merges & Workflow Reruns (`[A]` / `[U]` / `[M]` / `[R]`)**:
   - `[A]` submits a PR review (Approve / Request Changes / Comment) bundling any staged inline drafts.
   - `[U]` updates a behind PR branch from its base branch with base-CI failure warnings and confirmation.
   - `[M]` dynamically reads repository merge policies (`squash` / `merge` / `rebase`), shows check/conflict readiness, and enforces confirmation.
-  - `[R]` opens the workflow rerun confirmation modal across both `prs` and `runs` views, supporting **`Rerun failed jobs`** and **`Rerun all jobs`**
+  - `[R]` opens the workflow rerun confirmation modal in `runs` view, supporting **`Rerun failed jobs`** and **`Rerun all jobs`**
     (preferring failed/cancelled runs over already-passing workflows on the same SHA) and invalidating stale local caches on trigger.
   - Every remote write operation (Review, Update, Merge, Push, Rerun) requires explicit confirmation.
 - **Isolated Worktree Conflict Resolution (`[X]`)**:
@@ -114,16 +115,19 @@ All `[key]` badges and list rows support mouse clicks and scroll wheels alongsid
 
 | Key                                        | Action                                                                                                     |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------- |
-| `j` / `↓`, `k` / `↑`                       | Next / previous PR (or Run); in `files` / `diff`, select file or move diff line cursor; scroll in tall     |
-| `l` / `→` / `Tab`, `h` / `←` / `Shift+Tab` | `prs` view: switch focus `prs` / `files` / `diff`; `runs` view: next / previous Job                        |
+| `j` / `↓`, `k` / `↑`                       | Next / previous PR (or Run); in `Conversation`/`Commits`/`Files`, scroll, select commit/file, or move cursor |
+| `l` / `→` / `Tab`, `h` / `←` / `Shift+Tab` | `prs` view: switch focus `prs` / `files` / body; `runs` view: next / previous Job                           |
+| `[` / `]`                                  | `prs` view: cycle PR tabs (`Conversation` / `Commits` / `Files changed`)                                   |
+| `d`                                        | `prs` view: jump directly to `Files changed` tab                                                           |
 | `t`                                        | `prs` view: switch between `PR Checks` and `Post-Merge` stages                                             |
-| `i` / `V`                                  | `prs` view: add inline comment on cursor line (or `V` multi-line range), post now or save as draft         |
+| `i` / `V`                                  | `prs` view: comment (`Conversation` PR comment, or `Files` reply / inline comment + `V` range)           |
 | `x`                                        | `prs` view: resolve / unresolve the GraphQL review thread on the cursor line                               |
+| `D`                                        | `prs` view: toggle PR between Draft and Ready for review                                                   |
 | `A`                                        | `prs` view: open PR review modal (Approve / Request Changes / Comment, attaching draft inline comments)    |
 | `U`                                        | `prs` view: update behind PR branch from base                                                              |
 | `X`                                        | `prs` view: open isolated worktree conflict resolver (`1`/`o` `2`/`t` `3`/`b`, `e` `$EDITOR`, `P` push)     |
 | `M`                                        | `prs` view: open PR merge confirmation modal (`squash` / `merge` / `rebase` per repo policy)               |
-| `R`                                        | Open workflow rerun confirmation modal (`Rerun failed jobs` / `Rerun all jobs`, `prs` & `runs`)            |
+| `R`                                        | `runs` view: open workflow rerun confirmation modal (`Rerun failed jobs` / `Rerun all jobs`)               |
 | `v`                                        | Switch `prs` ↔ `runs` (auto-jumps to linked commit run or linked PR stage)                                 |
 | `n` / `p`                                  | `prs` view: next / previous changed file (and overview); `runs` view: next / previous step                 |
 | `e` / `E`                                  | `runs` view: jump to next / previous failure                                                               |
@@ -137,7 +141,7 @@ All `[key]` badges and list rows support mouse clicks and scroll wheels alongsid
 | `m`                                        | `prs` view: open only; `runs` view: default branch only                                                    |
 | `f`                                        | `prs` view: authored by `@me`; `runs` view: current branch only                                            |
 | `a`                                        | `prs` view: active tracking only; `runs` view: running only                                                |
-| `s`                                        | `runs` view: show or hide fully skipped runs                                                               |
+| `s`                                        | `prs` view (`Files`): toggle `VIEWED` state; `runs` view: show or hide fully skipped runs                  |
 | `PgUp` / `PgDn`, `Ctrl+U` / `Ctrl+D`       | Page up / down in diff or log                                                                              |
 | `Home` / `End`                             | Top of diff/log, or bottom / follow live log end                                                           |
 | `Space` / `r` / `Ctrl+R`                   | Refresh now                                                                                                |

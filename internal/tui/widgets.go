@@ -30,9 +30,6 @@ func RenderPanel(title, note, corner string, cornerColor lipgloss.TerminalColor,
 		tStyle = StyleBadBd
 	}
 
-	innerW := width - 2
-	innerH := height - 2
-
 	// Build top border: ┌─ title ─ note ────── corner ─┐
 	var leftParts []string
 	if title != "" {
@@ -55,7 +52,25 @@ func RenderPanel(title, note, corner string, cornerColor lipgloss.TerminalColor,
 		rightLabel = bStyle.Render(" ") + cStyle.Render(corner) + bStyle.Render("─")
 	}
 
-	// Trim note/leftLabel if top border overflows innerW.
+	return renderBoxedPanel(leftLabel, rightLabel, width, height, focused, borderColor, body)
+}
+
+func renderBoxedPanel(leftLabel, rightLabel string, width, height int, focused bool, borderColor lipgloss.TerminalColor, body string) string {
+	if width < 4 || height < 3 {
+		return ""
+	}
+	if borderColor == nil {
+		if focused {
+			borderColor = ColorAccent
+		} else {
+			borderColor = ColorDim
+		}
+	}
+	bStyle := lipgloss.NewStyle().Foreground(borderColor)
+	innerW := width - 2
+	innerH := height - 2
+
+	// Trim leftLabel if top border overflows innerW.
 	leftW := lipgloss.Width(leftLabel)
 	rightW := lipgloss.Width(rightLabel)
 	if leftW+rightW > innerW {

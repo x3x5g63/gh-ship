@@ -129,6 +129,29 @@ func TestControllerPRLifecycleDefaultViewAndAutoHandoff(t *testing.T) {
 	if files, ok := ctrl.PRFiles(15); !ok || len(files) != 2 {
 		t.Fatalf("expected selected PR #15 files auto-loaded in prs view, got ok=%v len=%d", ok, len(files))
 	}
+	if detail, ok := ctrl.PRDetail(15); !ok || detail.Number != 15 || len(detail.Timeline) != 4 || len(detail.Commits) != 1 {
+		t.Fatalf("expected PR #15 detail auto-loaded in prs view, got ok=%v detail=%+v", ok, detail)
+	}
+	// Post a PR Conversation comment and toggle Draft <-> Ready.
+	drainCmds(t, ctrl, ctrl.PostConversationComment(15, "Ready for final look"))
+	if toast := ctrl.ConsumeToast(); !strings.Contains(toast, "posted comment") {
+		t.Fatalf("expected conversation comment toast, got %q", toast)
+	}
+	if detail, ok := ctrl.PRDetail(15); !ok || len(detail.Timeline) != 5 {
+		t.Fatalf("expected PR #15 timeline updated to 5 items, got ok=%v len=%d", ok, len(detail.Timeline))
+	}
+	drainCmds(t, ctrl, ctrl.ToggleDraftState(15, true))
+	if p15, _ := ctrl.SelectedPRPipeline(); !p15.PR.Draft {
+		t.Fatalf("expected PR #15 converted to draft, got %+v", p15.PR)
+	}
+	drainCmds(t, ctrl, ctrl.ToggleDraftState(15, false))
+	if p15, _ := ctrl.SelectedPRPipeline(); p15.PR.Draft {
+		t.Fatalf("expected PR #15 marked ready for review, got %+v", p15.PR)
+	}
+	drainCmds(t, ctrl, ctrl.ToggleFileViewed(15, "app/views/checkouts/show.html.erb", true))
+	if d15, _ := ctrl.PRDetail(15); d15.ViewedFiles["app/views/checkouts/show.html.erb"] != "VIEWED" {
+		t.Fatalf("expected show.html.erb VIEWED, got %+v", d15.ViewedFiles)
+	}
 	if url := ctrl.ShareURL(); !strings.Contains(url, "/pull/15") {
 		t.Fatalf("expected ShareURL in prs view to return PR URL, got %q", url)
 	}

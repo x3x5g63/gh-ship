@@ -16,12 +16,15 @@
 - **PR 全生命周期、Diff 审查与交付（默认 `prs` 视图）**：
   - 左侧以精简 2 行 PR 卡片组织，通过 GraphQL 感知冲突（`⚡`）、落后主分支（`⇣`）、审批状态（`✓r` / `!r`）与跨 Fork 权限；右上 `pr` 摘要区分 **PR Checks**（合并前 `head_sha` 检查）与 **Post-Merge**（`merge_commit_sha` 触发的默认分支部署及 `pull_request(closed)` 清理流水线）。
   - 选中的 PR 从 `open` 变为 `merged` 时自动交接到 **Post-Merge** 阶段；按 `[t]`（或点击阶段胶囊）随时切换阶段，按 `[v]`（或点击 `[v] runs`）直接跳转到 `runs` 视图并定位到对应阶段的 Commit 运行记录。
-  - 右下常驻 **PR 概览与变更文件 Diff 面板（`files` + `diff`）**，选中 PR 后默认先看 `overview · description`，可用 `n`/`p` 或 `j`/`k` 切换文件并逐行移动代码光标，按 `V` 框选多行、按 `i` 添加行内评论（立即发送或暂存 Review 草稿），按 `x` 一键 **Resolve / Unresolve** 评审线程。
+  - 右下主工作区采用 GitHub PR 风格的三标签页布局（**`Conversation`** / **`Commits`** / **`Files changed`**，可用 `[`/`]` 切换或 `[d]` 直达文件变更）：
+    - **`Conversation`**（默认）：内置 Lip Gloss Markdown 渲染 PR 描述与评论（支持标题、表格、代码块、引用与任务列表），顶部内联展示元数据摘要（`Reviewers` / `Labels` / `Milestone` / 关联 Issue），按时间轴展示评论/Review/Commit/Label/Merge 事件，底部呈现 Checks/Merge 就绪状态卡片，支持直接发表普通评论（`[i]`）与切换 Draft ↔ Ready（`[D]`）。
+    - **`Commits`**：展示 PR 内每个 Commit 及 CI 检查状态，按 `[v]` 或 `Enter` 直接跳到 `runs` 视图查看该 Commit 日志。
+    - **`Files changed`**：按目录树分组展示变更文件（附未解决评论数 `💬` 与同步 GitHub 的 `VIEWED` 勾选状态 `[s]` / 点击 `✓`），支持多行框选（`V`）、行内评论与线程回复（`i`，支持回复线程、新建评论或暂存草稿）及 GraphQL **Resolve / Unresolve**（`x`）。
 - **PR 审批、更新分支、安全合并与工作流重跑（`[A]` / `[U]` / `[M]` / `[R]`）**：
   - `[A]` 提交 PR 审批（Approve / Request Changes / Comment），自动附带已暂存的草稿行内评论。
   - `[U]` 当 PR 落后目标分支时一键同步更新分支（若目标分支 CI 失败会给出风险提示并二次确认）。
   - `[M]` 动态读取仓库允许的合并策略（`squash` / `merge` / `rebase`），展示检查与冲突就绪度并要求二次确认。
-  - `[R]` 打开工作流重跑确认弹窗（同时支持 `prs` 与 `runs` 视图），支持 **`Rerun failed jobs`** 与 **`Rerun all jobs`**（优先聚焦失败/取消的工作流以免误重跑已通过的部署流），触发后自动清理旧缓存并立即追踪新运行状态。
+  - `[R]` 在 `runs` 视图打开工作流重跑确认弹窗，支持 **`Rerun failed jobs`** 与 **`Rerun all jobs`**（优先聚焦失败/取消的工作流以免误重跑已通过的部署流），触发后自动清理旧缓存并立即追踪新运行状态。
   - 所有远程写操作（Review、Update、Merge、Push、Rerun）均强制弹出二次确认框。
 - **隔离 Worktree 交互式解冲突（`[X]`）**：
   - 在 `/tmp` 创建与主工作区完全隔离的临时 `git worktree`，默认拉取并执行 `git merge origin/<base>`（弹窗可选 `git rebase origin/<base>` +
@@ -106,16 +109,19 @@ gh-ship --version                      # 打印版本号并退出
 
 | 按键                                       | 功能                                                                                                             |
 | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------- |
-| `j` / `↓`, `k` / `↑`                       | 下一个 / 上一个 PR（或 Run）；在 `files` / `diff` 面板选文件或移动代码行光标；全屏 `z` 模式下滚动内容         |
-| `l` / `→` / `Tab`, `h` / `←` / `Shift+Tab` | `prs` 视图：在 `prs` / `files` / `diff` 面板间切换聚焦；`runs` 视图：下一个 / 上一个 Job                         |
+| `j` / `↓`, `k` / `↑`                       | 下一个 / 上一个 PR（或 Run）；在 `Conversation`/`Commits`/`Files` 中滚动、选提交/文件或移动代码行光标         |
+| `l` / `→` / `Tab`, `h` / `←` / `Shift+Tab` | `prs` 视图：在 `prs` / `files` / 主内容面板间切换聚焦；`runs` 视图：下一个 / 上一个 Job                        |
+| `[` / `]`                                  | `prs` 视图：在 `Conversation` / `Commits` / `Files changed` 标签页间切换                                         |
+| `d`                                        | `prs` 视图：一键跳转到 `Files changed` 标签页                                                                    |
 | `t`                                        | `prs` 视图：在 `PR Checks` 与 `Post-Merge` 两阶段间切换                                                          |
-| `i` / `V`                                  | `prs` 视图：为当前光标行（或 `V` 框选的多行范围）添加行内评论（立即发送或暂存进 Review 草稿）                    |
+| `i` / `V`                                  | `prs` 视图：发表评论（`Conversation` 下发表普通评论；`Files` 下回复线程或添加行内评论，支持 `V` 框选） |
 | `x`                                        | `prs` 视图：切换当前光标所在评审评论的 Resolve / Unresolve 状态（GraphQL）                                       |
+| `D`                                        | `prs` 视图：切换 PR 的 Draft / Ready for review 状态                                                             |
 | `A`                                        | `prs` 视图：打开 PR 审批弹窗（Approve / Request Changes / Comment，附带草稿行内评论）                            |
 | `U`                                        | `prs` 视图：同步更新落后于目标分支的 PR 分支                                                                     |
 | `X`                                        | `prs` 视图：打开隔离 Worktree 交互式解冲突弹窗（`1`/`o` `2`/`t` `3`/`b`、`e` 调 `$EDITOR`、`P` 确认推送）        |
 | `M`                                        | `prs` 视图：打开 PR 合并弹窗（动态匹配仓库支持的 `squash` / `merge` / `rebase` 二次确认）                        |
-| `R`                                        | 打开工作流重跑确认弹窗（支持 Rerun failed jobs / Rerun all jobs，兼容 `prs` 与 `runs` 视图）                     |
+| `R`                                        | `runs` 视图：打开工作流重跑确认弹窗（支持 Rerun failed jobs / Rerun all jobs）                                  |
 | `v`                                        | 在 `prs` 与 `runs` 视图间联动跳转（自动定位对应阶段的 Commit Run 或关联的 PR）                                   |
 | `n` / `p`                                  | `prs` 视图：切换下一个 / 上一个变更文件（及 Overview）；`runs` 视图：跳转到下一个 / 上一个 Step 日志结尾        |
 | `e` / `E`                                  | `runs` 视图：跳转到下一个 / 上一个失败位置                                                                       |
@@ -129,7 +135,7 @@ gh-ship --version                      # 打印版本号并退出
 | `m`                                        | `prs` 视图：仅 open / 追踪中；`runs` 视图：仅默认分支                                                            |
 | `f`                                        | `prs` 视图：仅我创建的（`@me`）；`runs` 视图：仅当前分支（`current branch`）                                     |
 | `a`                                        | `prs` 视图：仅活跃追踪中；`runs` 视图：仅运行中                                                                  |
-| `s`                                        | `runs` 视图：显示或隐藏全跳过的运行                                                                              |
+| `s`                                        | `prs` 视图（`Files`）：切换文件 `VIEWED` 状态；`runs` 视图：显示或隐藏全跳过的运行                          |
 | `PgUp` / `PgDn`, `Ctrl+U` / `Ctrl+D`       | 上下滚动 Diff / 日志                                                                                             |
 | `Home` / `End`                             | 回到 Diff / 日志顶部，或滚到底部 / 跟随日志末尾                                                                  |
 | `Space` / `r` / `Ctrl+R`                   | 立即刷新                                                                                                         |

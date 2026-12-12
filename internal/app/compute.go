@@ -806,9 +806,13 @@ func (c *Controller) Show(asked, sha string) tea.Cmd {
 		c.prShaFetched = make(map[string]bool)
 		c.prFiles = make(map[int]cachedPRFiles)
 		c.prFilesLoadingKey = ""
+		c.prDetails = make(map[int]cachedPRDetail)
+		c.prDetailLoadingKey = ""
 		c.prComments = make(map[int][]github.PRComment)
 		c.PRFilesLoading = false
 		c.PRFilesError = ""
+		c.PRDetailLoading = false
+		c.PRDetailError = ""
 		c.PRMutating = false
 		c.CleanupConflictSession()
 		c.MergePolicy = github.RepoMergePolicy{}
