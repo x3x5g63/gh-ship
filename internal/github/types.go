@@ -210,11 +210,64 @@ type PRPipeline struct {
 	WaitingPostMerge bool
 }
 
-// PRLabel represents a GitHub label attached to a pull request.
+// PRLabel represents a GitHub label attached to a pull request or repository.
 type PRLabel struct {
+	ID          string
 	Name        string
 	Color       string
 	Description string
+}
+
+// RepoActor represents an assignable user / potential reviewer in a repository.
+type RepoActor struct {
+	ID    string
+	Login string
+	Name  string
+}
+
+// RepoMetadata holds repository labels and assignable users for metadata pickers.
+type RepoMetadata struct {
+	Labels          []PRLabel
+	AssignableUsers []RepoActor
+}
+
+// Reaction represents an emoji reaction group on a PR, comment, or review.
+type Reaction struct {
+	Content       string // THUMBS_UP, THUMBS_DOWN, LAUGH, HOORAY, CONFUSED, HEART, ROCKET, EYES
+	Count         int
+	ViewerReacted bool
+}
+
+// ReactionOptions lists GitHub's 8 standard reaction contents in display order.
+var ReactionOptions = []struct {
+	Content string
+	Emoji   string
+	Label   string
+}{
+	{"THUMBS_UP", "👍", "+1"},
+	{"THUMBS_DOWN", "👎", "-1"},
+	{"LAUGH", "😄", "laugh"},
+	{"HOORAY", "🎉", "hooray"},
+	{"CONFUSED", "😕", "confused"},
+	{"HEART", "❤️", "heart"},
+	{"ROCKET", "🚀", "rocket"},
+	{"EYES", "👀", "eyes"},
+}
+
+// ReactionEmoji returns the terminal emoji for a GitHub ReactionContent enum.
+func ReactionEmoji(content string) string {
+	for _, opt := range ReactionOptions {
+		if opt.Content == content {
+			return opt.Emoji
+		}
+	}
+	return content
+}
+
+// PendingReview represents the authenticated user's unsubmitted GitHub review.
+type PendingReview struct {
+	ID   string
+	Body string
 }
 
 // PRReviewer represents a reviewer on a pull request (requested or having submitted a review).
@@ -260,19 +313,24 @@ const (
 
 // PRTimelineItem represents one chronological entry on a PR Conversation timeline.
 type PRTimelineItem struct {
-	Kind        PRTimelineKind
-	ID          string
-	Actor       string
-	ActorRole   string // OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, etc.
-	Body        string
-	State       string // Review state or commit check state
-	CreatedAt   string
-	CommitSHA   string
-	CommitMsg   string
-	LabelName   string
-	LabelColor  string
-	TargetLogin string
-	Comments    []PRComment
+	Kind            PRTimelineKind
+	ID              string
+	Actor           string
+	ActorRole       string // OWNER, MEMBER, COLLABORATOR, CONTRIBUTOR, NONE, etc.
+	Body            string
+	State           string // Review state or commit check state
+	CreatedAt       string
+	CommitSHA       string
+	CommitMsg       string
+	LabelName       string
+	LabelColor      string
+	TargetLogin     string
+	Comments        []PRComment
+	Reactions       []Reaction
+	ViewerDidAuthor bool
+	ViewerCanUpdate bool
+	ViewerCanDelete bool
+	ViewerCanReact  bool
 }
 
 // PRDetail holds full GitHub PR page metadata, timeline, commits, viewed states, and threads.
@@ -291,6 +349,9 @@ type PRDetail struct {
 	Timeline          []PRTimelineItem
 	ViewedFiles       map[string]string // path -> VIEWED, UNVIEWED, DISMISSED
 	Threads           []PRComment
+	BodyReactions     []Reaction
+	ViewerCanReact    bool
+	PendingReview     *PendingReview
 }
 
 // State maps GitHub Actions status and conclusion strings into Omaci's canonical state.

@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/x3x5g63/gh-ship/internal/app"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
@@ -61,7 +61,11 @@ func RenderReviewModal(bg string, p github.PRPipeline, eventIdx int, comment str
 
 	footer := RenderKeycap("Enter", "submit "+strings.ToLower(events[eventIdx].label), true) + "   " +
 		RenderKeycap("Tab", "switch action", false) + "   " +
-		RenderKeycap("Esc", "cancel", false)
+		RenderKeycap("Ctrl+E", "editor", false)
+	if draftCount > 0 {
+		footer += "   " + RenderKeycap("Ctrl+X", "discard", false)
+	}
+	footer += "   " + RenderKeycap("Esc", "cancel", false)
 	if busy {
 		footer = StyleAccent.Render("submitting review…")
 	}
@@ -108,13 +112,13 @@ func RenderInlineCommentModal(bg string, p github.PRPipeline, target github.PRCo
 	}
 	opts := []opt{
 		{InlineModePost, "Post comment now"},
-		{InlineModeDraft, "Add to review draft ([A])"},
+		{InlineModeDraft, "Add to pending review ([A])"},
 	}
 	if replyThread != nil {
 		opts = []opt{
 			{InlineModeReply, "Reply to thread"},
 			{InlineModePost, "New comment"},
-			{InlineModeDraft, "Review draft ([A])"},
+			{InlineModeDraft, "Pending review ([A])"},
 		}
 	}
 	var pills []string
@@ -144,6 +148,7 @@ func RenderInlineCommentModal(bg string, p github.PRPipeline, target github.PRCo
 	}
 	footer := RenderKeycap("Enter", actionLbl, true) + "   " +
 		RenderKeycap("Tab", "switch mode", false) + "   " +
+		RenderKeycap("Ctrl+E", "editor", false) + "   " +
 		RenderKeycap("Esc", "cancel", false)
 	if busy {
 		footer = StyleAccent.Render("submitting comment…")
@@ -408,7 +413,9 @@ func RenderConversationCommentModal(bg string, p github.PRPipeline, body string,
 	lines = append(lines, " "+StyleAccentBd.Render(">")+" "+TruncateText(prompt, innerW-4))
 	lines = append(lines, "")
 
-	footer := RenderKeycap("Enter", "post comment", true) + "   " + RenderKeycap("Esc", "cancel", false)
+	footer := RenderKeycap("Enter", "post comment", true) + "   " +
+		RenderKeycap("Ctrl+E", "editor", false) + "   " +
+		RenderKeycap("Esc", "cancel", false)
 	if busy {
 		footer = StyleAccent.Render("posting comment…")
 	}

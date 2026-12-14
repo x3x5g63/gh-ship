@@ -9,12 +9,13 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
-	"github.com/charmbracelet/lipgloss"
+	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	"github.com/x3x5g63/gh-ship/internal/app"
 	"github.com/x3x5g63/gh-ship/internal/github"
 	"github.com/x3x5g63/gh-ship/internal/gitworktree"
 	"github.com/x3x5g63/gh-ship/internal/state"
+	"github.com/x3x5g63/gh-ship/internal/tui/syntax"
 )
 
 type logJumpKind int
@@ -39,6 +40,12 @@ type conflictEditorDoneMsg struct {
 	err error
 }
 
+type commentEditorDoneMsg struct {
+	target string // "conv", "inline", "review"
+	path   string
+	err    error
+}
+
 // Model is the root Bubble Tea model for gh-ship.
 type Model struct {
 	ctrl *app.Controller
@@ -57,15 +64,22 @@ type Model struct {
 	repoSelected int
 	repoScroll   int
 
-	prTab           PRTab
-	convScroll      int
-	lastConvRows    int
-	lastConvViewH   int
-	commitIdx       int
-	commitsScroll   int
-	convModalOpen   bool
-	convCommentBody string
-	draftModalOpen  bool
+	paletteOpen  bool
+	paletteQuery string
+	paletteIdx   int
+
+	prTab            PRTab
+	convScroll       int
+	lastConvRows     int
+	lastConvViewH    int
+	convBlockOffsets []int
+	convCards        []convCardTarget
+	convCardIdx      int
+	commitIdx        int
+	commitsScroll    int
+	convModalOpen    bool
+	convCommentBody  string
+	draftModalOpen   bool
 
 	diffFileIdx         int
 	diffFilesScroll     int
@@ -73,6 +87,8 @@ type Model struct {
 	diffCursorIdx       int
 	diffAnchorIdx       int
 	lastPatchLen        int
+	diffSplit           bool
+	diffHighlighter     *syntax.Highlighter
 	ensureCursorVisible bool
 	lastDiffRows        int
 	lastDiffViewH       int
@@ -80,6 +96,28 @@ type Model struct {
 	reviewModalOpen bool
 	reviewEventIdx  int
 	reviewComment   string
+
+	metaModalOpen        bool
+	metaKind             MetaPickerKind
+	metaQuery            string
+	metaCursor           int
+	metaSelected         map[string]bool
+	metaInitialReviewers []string
+
+	reactionModalOpen bool
+	reactionSubjectID string
+	reactionTitle     string
+	reactionExisting  []github.Reaction
+	reactionIdx       int
+
+	editModalOpen   bool
+	editKind        string
+	editID          string
+	editBody        string
+	deleteModalOpen bool
+	deleteKind      string
+	deleteID        string
+	deletePreview   string
 
 	draftComments     map[int][]github.PRComment
 	inlineModalOpen   bool
@@ -124,17 +162,18 @@ type Model struct {
 // NewModel creates the Bubble Tea TUI model wrapping a Controller.
 func NewModel(ctrl *app.Controller) *Model {
 	return &Model{
-		ctrl:          ctrl,
-		focusPanel:    "builds",
-		prTab:         PRTabConversation,
-		wrap:          true,
-		diffFileIdx:   0,
-		diffAnchorIdx: -1,
-		draftComments: make(map[int][]github.PRComment),
-		logFollow:     true,
-		logHighlight:  -1,
-		failureIndex:  -1,
-		repoMenuOpen:  ctrl.Repo == "",
+		ctrl:            ctrl,
+		focusPanel:      "builds",
+		prTab:           PRTabConversation,
+		wrap:            true,
+		diffFileIdx:     0,
+		diffAnchorIdx:   -1,
+		diffHighlighter: syntax.New("github-dark"),
+		draftComments:   make(map[int][]github.PRComment),
+		logFollow:       true,
+		logHighlight:    -1,
+		failureIndex:    -1,
+		repoMenuOpen:    ctrl.Repo == "",
 	}
 }
 
@@ -229,7 +268,7 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, scheduleUITick()
 
-	case tea.KeyMsg:
+	case tea.KeyPressMsg:
 		return m.handleKey(msg)
 
 	case tea.MouseMsg:
@@ -240,6 +279,29 @@ func (m *Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.showToast("editor exited: " + msg.err.Error())
 		}
 		return m, m.ctrl.ReloadConflictSession()
+	case commentEditorDoneMsg:
+		raw, readErr := os.ReadFile(msg.path)
+		_ = os.Remove(msg.path)
+		if msg.err != nil {
+			m.showToast("editor exited: " + msg.err.Error())
+			return m, nil
+		}
+		if readErr != nil {
+			m.showToast("failed to read editor draft: " + readErr.Error())
+			return m, nil
+		}
+		text := strings.TrimRight(string(raw), "\r\n")
+		switch msg.target {
+		case "conv":
+			m.convCommentBody = text
+		case "inline":
+			m.inlineCommentBody = text
+		case "review":
+			m.reviewComment = text
+		case "edit":
+			m.editBody = text
+		}
+		return m, nil
 	}
 
 	if cmd, handled := m.ctrl.HandleMsg(msg); handled {
@@ -302,7 +364,7 @@ func (m *Model) switchView() tea.Cmd {
 	return cmd
 }
 
-func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	if msg.String() == "ctrl+c" {
 		m.ctrl.CleanupConflictSession()
 		return m, tea.Quit
@@ -310,6 +372,21 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 
 	if m.repoMenuOpen {
 		return m.handleRepoMenuKey(msg)
+	}
+	if m.paletteOpen {
+		return m.handlePaletteKey(msg)
+	}
+	if m.metaModalOpen {
+		return m.handleMetaModalKey(msg)
+	}
+	if m.reactionModalOpen {
+		return m.handleReactionModalKey(msg)
+	}
+	if m.editModalOpen {
+		return m.handleEditModalKey(msg)
+	}
+	if m.deleteModalOpen {
+		return m.handleDeleteModalKey(msg)
 	}
 	if m.conflictModalOpen {
 		return m.handleConflictModalKey(msg)
@@ -363,7 +440,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.repoSelected = 0
 		m.repoScroll = 0
 		return m, m.ctrl.FetchRepositories()
-	case " ", "r", "ctrl+r":
+	case " ", "space", "r", "ctrl+r":
 		return m, m.ctrl.Refresh()
 
 	// View & PR stage / tabs / diff / review / merge
@@ -413,6 +490,27 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
 			return m, m.toggleResolveThreadAtCursor()
 		}
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabConversation {
+			m.openDeleteFocusedComment()
+			return m, nil
+		}
+	case "L":
+		if m.ctrl.View == app.ViewPRs {
+			return m, m.openMetaPicker(MetaLabels)
+		}
+	case "W":
+		if m.ctrl.View == app.ViewPRs {
+			return m, m.openMetaPicker(MetaReviewers)
+		}
+	case "P":
+		if m.ctrl.View == app.ViewPRs {
+			return m, m.openMetaPicker(MetaAssignees)
+		}
+	case "+":
+		if m.ctrl.View == app.ViewPRs {
+			m.openReactionPicker()
+			return m, nil
+		}
 	case "A":
 		if m.ctrl.View == app.ViewPRs {
 			m.openReviewModal()
@@ -436,6 +534,20 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "R":
 		if m.ctrl.View == app.ViewRuns {
 			m.openRerunModal()
+			return m, nil
+		}
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
+			m.openInlineQuoteReply()
+			return m, nil
+		}
+	case ":":
+		m.paletteOpen = true
+		m.paletteQuery = ""
+		m.paletteIdx = 0
+		return m, nil
+	case "|":
+		if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
+			m.diffSplit = !m.diffSplit
 			return m, nil
 		}
 
@@ -525,10 +637,13 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			m.moveStep(-1)
 		}
 
-	// Failure navigation (runs view)
+	// Failure navigation (runs view) / Comment edit (prs view)
 	case "e":
 		if m.ctrl.View == app.ViewRuns {
 			m.jumpToFailure(m.failureIndex + 1)
+		} else if m.ctrl.View == app.ViewPRs {
+			m.openEditFocusedComment()
+			return m, nil
 		}
 	case "E":
 		if m.ctrl.View == app.ViewRuns {
@@ -647,6 +762,14 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 
 	// Log / Diff scrolling
+	case "{":
+		if m.ctrl.View == app.ViewPRs {
+			m.jumpPRBlock(-1)
+		}
+	case "}":
+		if m.ctrl.View == app.ViewPRs {
+			m.jumpPRBlock(1)
+		}
 	case "pgdown", "ctrl+d":
 		m.scrollContentBy(max(1, m.activeViewHeight()*9/10))
 	case "pgup", "ctrl+u":
@@ -715,7 +838,7 @@ func (m *Model) handleKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	return m, nil
 }
 
-func (m *Model) handleRepoMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleRepoMenuKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	shown := FilterRepositories(m.ctrl.Repositories, m.repoQuery)
 	switch msg.String() {
 	case "esc":
@@ -754,8 +877,8 @@ func (m *Model) handleRepoMenuKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.repoQuery = ""
 		m.repoSelected = 0
 	default:
-		if len(msg.Runes) > 0 {
-			m.repoQuery += string(msg.Runes)
+		if txt := msg.Key().Text; txt != "" {
+			m.repoQuery += txt
 			m.repoSelected = 0
 		}
 	}
@@ -774,29 +897,31 @@ func (m *Model) pickRepo(name string) (tea.Model, tea.Cmd) {
 }
 
 func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
+	ev := msg.Mouse()
+	_, isClick := msg.(tea.MouseClickMsg)
 	if m.repoMenuOpen {
 		shown := FilterRepositories(m.ctrl.Repositories, m.repoQuery)
-		switch msg.Button {
-		case tea.MouseButtonWheelDown:
+		switch ev.Button {
+		case tea.MouseWheelDown:
 			if len(shown) > 0 {
 				m.repoSelected = clampInt(m.repoSelected+1, 0, len(shown)-1)
 			}
 			return m, nil
-		case tea.MouseButtonWheelUp:
+		case tea.MouseWheelUp:
 			if len(shown) > 0 {
 				m.repoSelected = clampInt(m.repoSelected-1, 0, len(shown)-1)
 			}
 			return m, nil
-		case tea.MouseButtonLeft:
-			if msg.Action == tea.MouseActionPress {
-				if !m.repoRect.Contains(msg.X, msg.Y) {
+		case tea.MouseLeft:
+			if isClick {
+				if !m.repoRect.Contains(ev.X, ev.Y) {
 					if m.ctrl.Repo != "" {
 						m.repoMenuOpen = false
 					}
 					return m, nil
 				}
 				for _, rh := range m.repoHit {
-					if msg.Y == rh.Y {
+					if ev.Y == rh.Y {
 						return m.pickRepo(rh.Name)
 					}
 				}
@@ -805,8 +930,8 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if m.reviewModalOpen || m.mergeModalOpen || m.updateModalOpen || m.inlineModalOpen || m.convModalOpen || m.draftModalOpen || m.conflictModalOpen || m.rerunModalOpen {
-		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress && !m.modalRect.Contains(msg.X, msg.Y) {
+	if m.reviewModalOpen || m.mergeModalOpen || m.updateModalOpen || m.inlineModalOpen || m.convModalOpen || m.draftModalOpen || m.conflictModalOpen || m.rerunModalOpen || m.paletteOpen || m.metaModalOpen || m.reactionModalOpen || m.editModalOpen || m.deleteModalOpen {
+		if ev.Button == tea.MouseLeft && isClick && !m.modalRect.Contains(ev.X, ev.Y) {
 			m.reviewModalOpen = false
 			m.mergeModalOpen = false
 			m.updateModalOpen = false
@@ -814,6 +939,11 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.convModalOpen = false
 			m.draftModalOpen = false
 			m.rerunModalOpen = false
+			m.paletteOpen = false
+			m.metaModalOpen = false
+			m.reactionModalOpen = false
+			m.editModalOpen = false
+			m.deleteModalOpen = false
 			if m.conflictModalOpen && m.ctrl.ConflictSession == nil && !m.ctrl.ConflictBusy {
 				m.conflictModalOpen = false
 				m.ctrl.ConflictError = ""
@@ -823,30 +953,30 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 	}
 
 	if m.helpVisible {
-		if msg.Button == tea.MouseButtonLeft && msg.Action == tea.MouseActionPress {
+		if ev.Button == tea.MouseLeft && isClick {
 			m.helpVisible = false
 		}
 		return m, nil
 	}
 
 	// Wheel scrolling.
-	if msg.Button == tea.MouseButtonWheelDown || msg.Button == tea.MouseButtonWheelUp {
+	if ev.Button == tea.MouseWheelDown || ev.Button == tea.MouseWheelUp {
 		delta := 3
-		if msg.Button == tea.MouseButtonWheelUp {
+		if ev.Button == tea.MouseWheelUp {
 			delta = -3
 		}
 		switch {
-		case m.regions.BuildsRect.Contains(msg.X, msg.Y):
+		case m.regions.BuildsRect.Contains(ev.X, ev.Y):
 			m.buildsScroll = max(0, m.buildsScroll+delta)
-		case m.regions.JobsRect.Contains(msg.X, msg.Y):
+		case m.regions.JobsRect.Contains(ev.X, ev.Y):
 			m.jobsScroll = max(0, m.jobsScroll+delta)
-		case m.regions.StepsRect.Contains(msg.X, msg.Y):
+		case m.regions.StepsRect.Contains(ev.X, ev.Y):
 			m.stepsScroll = max(0, m.stepsScroll+delta)
-		case m.regions.ConvRect.Contains(msg.X, msg.Y):
+		case m.regions.ConvRect.Contains(ev.X, ev.Y):
 			m.scrollConvBy(delta)
-		case m.regions.DiffFilesRect.Contains(msg.X, msg.Y):
+		case m.regions.DiffFilesRect.Contains(ev.X, ev.Y):
 			m.diffFilesScroll = max(0, m.diffFilesScroll+delta)
-		case m.regions.DiffBodyRect.Contains(msg.X, msg.Y):
+		case m.regions.DiffBodyRect.Contains(ev.X, ev.Y):
 			m.scrollDiffBy(delta)
 		default:
 			m.scrollContentBy(delta)
@@ -854,12 +984,12 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
-	if msg.Button != tea.MouseButtonLeft || msg.Action != tea.MouseActionPress {
+	if ev.Button != tea.MouseLeft || !isClick {
 		return m, nil
 	}
 
 	for _, hb := range m.hits {
-		if !hb.Rect.Contains(msg.X, msg.Y) {
+		if !hb.Rect.Contains(ev.X, ev.Y) {
 			continue
 		}
 		switch hb.Action {
@@ -1012,6 +1142,10 @@ func (m *Model) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			m.toggleWrap()
 		case HitToggleTall:
 			m.toggleTall()
+		case HitToggleDiffSplit:
+			if m.ctrl.View == app.ViewPRs && m.prTab == PRTabFiles {
+				m.diffSplit = !m.diffSplit
+			}
 		case HitFollowEnd:
 			m.focusPanel = "log"
 			m.logFollow = true
@@ -1225,6 +1359,7 @@ func (m *Model) openInlineCommentModal() {
 		mode = InlineModeReply
 	}
 	m.inlineModalOpen = true
+	m.ensureCursorVisible = true
 	m.inlineMode = mode
 	m.inlineReplyThread = replyPtr
 	m.inlineCommentBody = ""
@@ -1320,7 +1455,7 @@ func (m *Model) openConvCommentModal() {
 	m.convCommentBody = ""
 }
 
-func (m *Model) handleConvModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleConvModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.convModalOpen = false
@@ -1343,11 +1478,17 @@ func (m *Model) handleConvModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if len(runes) > 0 {
 			m.convCommentBody = string(runes[:len(runes)-1])
 		}
+	case "tab":
+		if next, ok := m.tryCompleteMention(m.convCommentBody); ok {
+			m.convCommentBody = next
+		}
 	case "ctrl+u":
 		m.convCommentBody = ""
+	case "ctrl+e":
+		return m, m.openCommentEditor("conv", m.convCommentBody)
 	default:
-		if len(msg.Runes) > 0 {
-			m.convCommentBody += string(msg.Runes)
+		if txt := msg.Key().Text; txt != "" {
+			m.convCommentBody += txt
 		}
 	}
 	return m, nil
@@ -1365,7 +1506,7 @@ func (m *Model) openDraftModal() {
 	m.draftModalOpen = true
 }
 
-func (m *Model) handleDraftModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleDraftModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.draftModalOpen = false
@@ -1426,7 +1567,7 @@ func (m *Model) openUpdateBranchModal() {
 	m.updateModalOpen = true
 }
 
-func (m *Model) handleReviewModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleReviewModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.reviewModalOpen = false
@@ -1438,6 +1579,12 @@ func (m *Model) handleReviewModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.reviewModalOpen = false
 		return m, nil
 	case "tab", "right":
+		if msg.String() == "tab" {
+			if next, ok := m.tryCompleteMention(m.reviewComment); ok {
+				m.reviewComment = next
+				return m, nil
+			}
+		}
 		m.reviewEventIdx = (m.reviewEventIdx + 1) % len(events)
 	case "shift+tab", "left":
 		m.reviewEventIdx = (m.reviewEventIdx - 1 + len(events)) % len(events)
@@ -1462,14 +1609,20 @@ func (m *Model) handleReviewModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		ev := events[clampInt(m.reviewEventIdx, 0, len(events)-1)]
 		comment := m.reviewComment
-		drafts := append([]github.PRComment(nil), m.draftComments[p.PR.Number]...)
-		if ev == github.ReviewComment && strings.TrimSpace(comment) == "" && len(drafts) == 0 {
+		pendingCnt := m.ctrl.PendingReviewCount(p.PR.Number) + len(m.draftComments[p.PR.Number])
+		if ev == github.ReviewComment && strings.TrimSpace(comment) == "" && pendingCnt == 0 {
 			m.showToast("comment review needs summary text or an inline draft")
 			return m, nil
 		}
+		drafts := append([]github.PRComment(nil), m.draftComments[p.PR.Number]...)
 		delete(m.draftComments, p.PR.Number)
 		m.reviewModalOpen = false
 		return m, m.ctrl.SubmitReview(p.PR.Number, ev, comment, drafts)
+	case "ctrl+x":
+		if m.hasPendingReview(p.PR.Number) {
+			m.reviewModalOpen = false
+			return m, m.ctrl.DiscardPendingReview(p.PR.Number)
+		}
 	case "backspace", "ctrl+h":
 		runes := []rune(m.reviewComment)
 		if len(runes) > 0 {
@@ -1477,15 +1630,17 @@ func (m *Model) handleReviewModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "ctrl+u":
 		m.reviewComment = ""
+	case "ctrl+e":
+		return m, m.openCommentEditor("review", m.reviewComment)
 	default:
-		if len(msg.Runes) > 0 {
-			m.reviewComment += string(msg.Runes)
+		if txt := msg.Key().Text; txt != "" {
+			m.reviewComment += txt
 		}
 	}
 	return m, nil
 }
 
-func (m *Model) handleInlineModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleInlineModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.inlineModalOpen = false
@@ -1500,6 +1655,12 @@ func (m *Model) handleInlineModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.inlineModalOpen = false
 		return m, nil
 	case "tab", "right":
+		if msg.String() == "tab" {
+			if next, ok := m.tryCompleteMention(m.inlineCommentBody); ok {
+				m.inlineCommentBody = next
+				return m, nil
+			}
+		}
 		cur := 0
 		for i, md := range modes {
 			if md == m.inlineMode {
@@ -1532,16 +1693,16 @@ func (m *Model) handleInlineModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		m.inlineModalOpen = false
 		m.diffAnchorIdx = -1
 		if m.inlineMode == InlineModeReply && m.inlineReplyThread != nil {
+			if m.hasPendingReview(p.PR.Number) {
+				return m, m.ctrl.AddPendingThreadReply(p.PR.Number, m.inlineReplyThread.ThreadID, body)
+			}
 			return m, m.ctrl.ReplyToReviewThread(p.PR.Number, m.inlineReplyThread.ThreadID, body)
 		}
 		if m.inlineMode == InlineModeDraft {
-			cm.Draft = true
-			if m.draftComments == nil {
-				m.draftComments = make(map[int][]github.PRComment)
+			if m.inlineReplyThread != nil {
+				return m, m.ctrl.AddPendingThreadReply(p.PR.Number, m.inlineReplyThread.ThreadID, body)
 			}
-			m.draftComments[p.PR.Number] = append(m.draftComments[p.PR.Number], cm)
-			m.showToast(fmt.Sprintf("added inline draft (%d pending for [A] review)", len(m.draftComments[p.PR.Number])))
-			return m, nil
+			return m, m.ctrl.AddPendingInlineComment(p.PR.Number, cm)
 		}
 		cm.Draft = false
 		return m, m.ctrl.PostInlineComment(p.PR.Number, p.PR.HeadSHA, cm)
@@ -1552,15 +1713,17 @@ func (m *Model) handleInlineModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		}
 	case "ctrl+u":
 		m.inlineCommentBody = ""
+	case "ctrl+e":
+		return m, m.openCommentEditor("inline", m.inlineCommentBody)
 	default:
-		if len(msg.Runes) > 0 {
-			m.inlineCommentBody += string(msg.Runes)
+		if txt := msg.Key().Text; txt != "" {
+			m.inlineCommentBody += txt
 		}
 	}
 	return m, nil
 }
 
-func (m *Model) handleMergeModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleMergeModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.mergeModalOpen = false
@@ -1613,14 +1776,14 @@ func (m *Model) handleMergeModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "ctrl+u":
 		m.mergeTitle = ""
 	default:
-		if len(msg.Runes) > 0 {
-			m.mergeTitle += string(msg.Runes)
+		if txt := msg.Key().Text; txt != "" {
+			m.mergeTitle += txt
 		}
 	}
 	return m, nil
 }
 
-func (m *Model) handleUpdateModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleUpdateModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.updateModalOpen = false
@@ -1664,7 +1827,7 @@ func (m *Model) openConflictModal() {
 	m.ctrl.ConflictError = ""
 }
 
-func (m *Model) handleConflictModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleConflictModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	p, ok := m.ctrl.SelectedPRPipeline()
 	if !ok {
 		m.conflictModalOpen = false
@@ -1777,6 +1940,500 @@ func (m *Model) applyConflictChoice(sess *gitworktree.Session, choice gitworktre
 	return m.ctrl.ResolveConflictChoice(cf.Path, bIdx, choice)
 }
 
+func (m *Model) jumpPRBlock(dir int) {
+	switch m.prTab {
+	case PRTabConversation:
+		if len(m.convCards) > 0 {
+			next := clampInt(m.convCardIdx+dir, 0, len(m.convCards)-1)
+			m.convCardIdx = next
+			m.convScroll = clampInt(m.convCards[next].Offset, 0, max(0, m.lastConvRows-m.lastConvViewH))
+			return
+		}
+		if len(m.convBlockOffsets) == 0 {
+			return
+		}
+		if dir > 0 {
+			for _, off := range m.convBlockOffsets {
+				if off > m.convScroll {
+					m.convScroll = clampInt(off, 0, max(0, m.lastConvRows-m.lastConvViewH))
+					return
+				}
+			}
+			m.convScroll = max(0, m.lastConvRows-m.lastConvViewH)
+			return
+		}
+		for i := len(m.convBlockOffsets) - 1; i >= 0; i-- {
+			off := m.convBlockOffsets[i]
+			if off < m.convScroll {
+				m.convScroll = clampInt(off, 0, max(0, m.lastConvRows-m.lastConvViewH))
+				return
+			}
+		}
+		m.convScroll = 0
+	case PRTabFiles:
+		p, ok := m.ctrl.SelectedPRPipeline()
+		if !ok {
+			return
+		}
+		files, okF := m.ctrl.PRFiles(p.PR.Number)
+		if !okF || m.diffFileIdx < 0 || m.diffFileIdx >= len(files) {
+			return
+		}
+		patchLines := github.ParsePatchLines(files[m.diffFileIdx].Patch)
+		if len(patchLines) == 0 {
+			return
+		}
+		if dir > 0 {
+			for i := m.diffCursorIdx + 1; i < len(patchLines); i++ {
+				if patchLines[i].Kind == "hunk" {
+					m.diffCursorIdx = i
+					m.ensureCursorVisible = true
+					return
+				}
+			}
+		} else {
+			for i := m.diffCursorIdx - 1; i >= 0; i-- {
+				if patchLines[i].Kind == "hunk" {
+					m.diffCursorIdx = i
+					m.ensureCursorVisible = true
+					return
+				}
+			}
+		}
+	}
+}
+
+func (m *Model) handlePaletteKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	items := filterCommands(m.buildCommandPalette(), m.paletteQuery)
+	switch msg.String() {
+	case "esc":
+		m.paletteOpen = false
+		return m, nil
+	case "up", "ctrl+p", "ctrl+k":
+		if len(items) > 0 {
+			m.paletteIdx = clampInt(m.paletteIdx-1, 0, len(items)-1)
+		}
+	case "down", "ctrl+n", "ctrl+j":
+		if len(items) > 0 {
+			m.paletteIdx = clampInt(m.paletteIdx+1, 0, len(items)-1)
+		}
+	case "enter":
+		if len(items) > 0 {
+			sel := items[clampInt(m.paletteIdx, 0, len(items)-1)]
+			if sel.DisabledReason != "" {
+				m.showToast(sel.DisabledReason)
+				return m, nil
+			}
+			m.paletteOpen = false
+			if sel.Run != nil {
+				return m, sel.Run(m)
+			}
+		}
+		return m, nil
+	case "backspace", "ctrl+h":
+		runes := []rune(m.paletteQuery)
+		if len(runes) > 0 {
+			m.paletteQuery = string(runes[:len(runes)-1])
+			m.paletteIdx = 0
+		}
+	case "ctrl+u":
+		m.paletteQuery = ""
+		m.paletteIdx = 0
+	default:
+		if txt := msg.Key().Text; txt != "" {
+			m.paletteQuery += txt
+			m.paletteIdx = 0
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) hasPendingReview(prNum int) bool {
+	if m.ctrl.PendingReviewCount(prNum) > 0 || len(m.draftComments[prNum]) > 0 {
+		return true
+	}
+	if d, ok := m.ctrl.PRDetail(prNum); ok && d.PendingReview != nil && d.PendingReview.ID != "" {
+		return true
+	}
+	return false
+}
+
+func (m *Model) openMetaPicker(kind MetaPickerKind) tea.Cmd {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return nil
+	}
+	if kind == MetaReviewers && (p.PR.State != "open" || p.PR.Merged) {
+		m.showToast("cannot edit reviewers on a closed or merged PR")
+		return nil
+	}
+	m.metaModalOpen = true
+	m.metaKind = kind
+	m.metaQuery = ""
+	m.metaCursor = 0
+	m.metaSelected = make(map[string]bool)
+	m.metaInitialReviewers = nil
+
+	if d, okD := m.ctrl.PRDetail(p.PR.Number); okD {
+		switch kind {
+		case MetaLabels:
+			for _, lb := range d.Labels {
+				if lb.ID != "" {
+					m.metaSelected[lb.ID] = true
+				} else {
+					for _, rl := range m.ctrl.RepoMeta.Labels {
+						if rl.Name == lb.Name && rl.ID != "" {
+							m.metaSelected[rl.ID] = true
+						}
+					}
+				}
+			}
+		case MetaReviewers:
+			for _, rv := range d.Reviewers {
+				if rv.Requested && rv.Login != "" {
+					m.metaSelected[rv.Login] = true
+					m.metaInitialReviewers = append(m.metaInitialReviewers, rv.Login)
+				}
+			}
+		case MetaAssignees:
+			for _, a := range d.Assignees {
+				for _, u := range m.ctrl.RepoMeta.AssignableUsers {
+					if strings.EqualFold(u.Login, a) && u.ID != "" {
+						m.metaSelected[u.ID] = true
+					}
+				}
+			}
+		}
+	}
+	return m.ctrl.FetchRepoMetadata()
+}
+
+func (m *Model) handleMetaModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.metaModalOpen = false
+		return m, nil
+	}
+	opts := filterMetaOptions(buildMetaOptions(m.metaKind, m.ctrl.RepoMeta, p.PR.Author), m.metaQuery)
+	switch msg.String() {
+	case "esc":
+		m.metaModalOpen = false
+		return m, nil
+	case "up", "ctrl+p", "ctrl+k":
+		if len(opts) > 0 {
+			m.metaCursor = clampInt(m.metaCursor-1, 0, len(opts)-1)
+		}
+	case "down", "ctrl+n", "ctrl+j":
+		if len(opts) > 0 {
+			m.metaCursor = clampInt(m.metaCursor+1, 0, len(opts)-1)
+		}
+	case " ", "space":
+		if len(opts) > 0 {
+			sel := opts[clampInt(m.metaCursor, 0, len(opts)-1)]
+			if m.metaSelected == nil {
+				m.metaSelected = make(map[string]bool)
+			}
+			if m.metaSelected[sel.Key] {
+				delete(m.metaSelected, sel.Key)
+			} else {
+				m.metaSelected[sel.Key] = true
+			}
+		}
+	case "enter":
+		keys := make([]string, 0, len(m.metaSelected))
+		for k, on := range m.metaSelected {
+			if on {
+				keys = append(keys, k)
+			}
+		}
+		m.metaModalOpen = false
+		switch m.metaKind {
+		case MetaLabels:
+			return m, m.ctrl.SetPRLabels(p.PR.Number, keys)
+		case MetaAssignees:
+			return m, m.ctrl.SetPRAssignees(p.PR.Number, keys)
+		case MetaReviewers:
+			return m, m.ctrl.SetPRReviewers(p.PR.Number, m.metaInitialReviewers, keys)
+		}
+		return m, nil
+	case "backspace", "ctrl+h":
+		runes := []rune(m.metaQuery)
+		if len(runes) > 0 {
+			m.metaQuery = string(runes[:len(runes)-1])
+			m.metaCursor = 0
+		}
+	case "ctrl+u":
+		m.metaQuery = ""
+		m.metaCursor = 0
+	default:
+		if txt := msg.Key().Text; txt != "" {
+			m.metaQuery += txt
+			m.metaCursor = 0
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) focusedConvCard() (convCardTarget, bool) {
+	if len(m.convCards) == 0 {
+		return convCardTarget{}, false
+	}
+	idx := clampInt(m.convCardIdx, 0, len(m.convCards)-1)
+	return m.convCards[idx], true
+}
+
+func (m *Model) openReactionPicker() {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	if m.prTab == PRTabFiles {
+		files, _ := m.ctrl.PRFiles(p.PR.Number)
+		if th, hasTh := m.currentDiffThread(p, files); hasTh && th.NodeID != "" {
+			m.reactionModalOpen = true
+			m.reactionSubjectID = th.NodeID
+			m.reactionTitle = fmt.Sprintf("react to @%s (%s:L%d)", th.Author, th.Path, th.Line)
+			m.reactionExisting = th.Reactions
+			m.reactionIdx = 0
+			return
+		}
+		m.showToast("move cursor to a review thread to react")
+		return
+	}
+	if card, okC := m.focusedConvCard(); okC && card.SubjectID != "" {
+		m.reactionModalOpen = true
+		m.reactionSubjectID = card.SubjectID
+		m.reactionTitle = "react to " + card.Title
+		m.reactionExisting = card.Reactions
+		m.reactionIdx = 0
+		return
+	}
+	m.showToast("no reactable item focused")
+}
+
+func (m *Model) handleReactionModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.reactionModalOpen = false
+		return m, nil
+	}
+	toggleAt := func(idx int) tea.Cmd {
+		opt := github.ReactionOptions[clampInt(idx, 0, len(github.ReactionOptions)-1)]
+		already := false
+		for _, r := range m.reactionExisting {
+			if r.Content == opt.Content && r.ViewerReacted {
+				already = true
+				break
+			}
+		}
+		m.reactionModalOpen = false
+		return m.ctrl.ToggleReaction(p.PR.Number, m.reactionSubjectID, opt.Content, !already)
+	}
+	switch msg.String() {
+	case "esc":
+		m.reactionModalOpen = false
+	case "left", "h", "up", "k":
+		m.reactionIdx = (m.reactionIdx - 1 + len(github.ReactionOptions)) % len(github.ReactionOptions)
+	case "right", "l", "down", "j", "tab":
+		m.reactionIdx = (m.reactionIdx + 1) % len(github.ReactionOptions)
+	case "1", "2", "3", "4", "5", "6", "7", "8":
+		idx := int(msg.String()[0] - '1')
+		return m, toggleAt(idx)
+	case "enter":
+		return m, toggleAt(m.reactionIdx)
+	}
+	return m, nil
+}
+
+func (m *Model) openEditFocusedComment() {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	if m.prTab == PRTabFiles {
+		files, _ := m.ctrl.PRFiles(p.PR.Number)
+		if th, hasTh := m.currentDiffThread(p, files); hasTh && th.NodeID != "" && (th.ViewerCanUpdate || th.ViewerDidAuthor) {
+			m.editModalOpen = true
+			m.editKind = "thread"
+			m.editID = th.NodeID
+			m.editBody = th.Body
+			return
+		}
+		m.showToast("move cursor to your own review thread comment to edit")
+		return
+	}
+	if card, okC := m.focusedConvCard(); okC && card.CanEdit && card.SubjectID != "" {
+		m.editModalOpen = true
+		m.editKind = card.Kind
+		m.editID = card.SubjectID
+		m.editBody = card.Body
+		return
+	}
+	m.showToast("focus your own comment ({ / }) to edit")
+}
+
+func (m *Model) handleEditModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.editModalOpen = false
+		return m, nil
+	}
+	switch msg.String() {
+	case "esc":
+		m.editModalOpen = false
+		return m, nil
+	case "enter":
+		body := strings.TrimSpace(m.editBody)
+		if body == "" {
+			m.showToast("comment body cannot be empty")
+			return m, nil
+		}
+		m.editModalOpen = false
+		return m, m.ctrl.UpdateComment(p.PR.Number, m.editKind, m.editID, body)
+	case "tab":
+		if next, ok := m.tryCompleteMention(m.editBody); ok {
+			m.editBody = next
+		}
+	case "backspace", "ctrl+h":
+		runes := []rune(m.editBody)
+		if len(runes) > 0 {
+			m.editBody = string(runes[:len(runes)-1])
+		}
+	case "ctrl+u":
+		m.editBody = ""
+	case "ctrl+e":
+		return m, m.openCommentEditor("edit", m.editBody)
+	default:
+		if txt := msg.Key().Text; txt != "" {
+			m.editBody += txt
+		}
+	}
+	return m, nil
+}
+
+func (m *Model) openDeleteFocusedComment() {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return
+	}
+	if m.prTab == PRTabFiles {
+		files, _ := m.ctrl.PRFiles(p.PR.Number)
+		if th, hasTh := m.currentDiffThread(p, files); hasTh && th.NodeID != "" && (th.ViewerCanDelete || th.ViewerDidAuthor) {
+			m.deleteModalOpen = true
+			m.deleteKind = "thread"
+			m.deleteID = th.NodeID
+			m.deletePreview = th.Body
+			return
+		}
+		m.showToast("move cursor to your own review thread comment to delete")
+		return
+	}
+	if card, okC := m.focusedConvCard(); okC && card.CanDelete && card.SubjectID != "" {
+		m.deleteModalOpen = true
+		m.deleteKind = card.Kind
+		m.deleteID = card.SubjectID
+		m.deletePreview = card.Body
+		return
+	}
+	m.showToast("focus your own comment ({ / }) to delete")
+}
+
+func (m *Model) handleDeleteModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		m.deleteModalOpen = false
+		return m, nil
+	}
+	switch msg.String() {
+	case "esc", "n", "N":
+		m.deleteModalOpen = false
+	case "enter", "y", "Y":
+		m.deleteModalOpen = false
+		return m, m.ctrl.DeleteComment(p.PR.Number, m.deleteKind, m.deleteID)
+	}
+	return m, nil
+}
+
+func (m *Model) openInlineQuoteReply() {
+	m.openInlineCommentModal()
+	if m.inlineModalOpen && m.inlineReplyThread != nil {
+		quoted := "> " + strings.ReplaceAll(strings.TrimSpace(m.inlineReplyThread.Body), "\n", "\n> ") + "\n\n"
+		m.inlineCommentBody = quoted
+	}
+}
+
+func (m *Model) tryCompleteMention(body string) (string, bool) {
+	atIdx := strings.LastIndex(body, "@")
+	if atIdx < 0 {
+		return body, false
+	}
+	if atIdx > 0 {
+		prev := body[atIdx-1]
+		if prev != ' ' && prev != '\n' && prev != '\t' {
+			return body, false
+		}
+	}
+	prefix := strings.ToLower(body[atIdx+1:])
+	if strings.ContainsAny(prefix, " \n\t") {
+		return body, false
+	}
+	p, ok := m.ctrl.SelectedPRPipeline()
+	if !ok {
+		return body, false
+	}
+	seen := map[string]bool{}
+	var candidates []string
+	add := func(login string) {
+		if login == "" || strings.EqualFold(login, m.ctrl.CurrentUser) || strings.HasSuffix(login, "[bot]") || strings.EqualFold(login, "copilot") {
+			return
+		}
+		k := strings.ToLower(login)
+		if seen[k] {
+			return
+		}
+		seen[k] = true
+		candidates = append(candidates, login)
+	}
+	add(p.PR.Author)
+	if det, okD := m.ctrl.PRDetail(p.PR.Number); okD {
+		for _, r := range det.Reviewers {
+			add(r.Login)
+		}
+		for _, a := range det.Assignees {
+			add(a)
+		}
+		for _, it := range det.Timeline {
+			add(it.Actor)
+		}
+		for _, th := range det.Threads {
+			add(th.Author)
+		}
+	}
+	for _, login := range candidates {
+		if prefix == "" || strings.HasPrefix(strings.ToLower(login), prefix) {
+			return body[:atIdx] + "@" + login + " ", true
+		}
+	}
+	return body, false
+}
+
+func (m *Model) openCommentEditor(target, initial string) tea.Cmd {
+	tmp, err := os.CreateTemp("", "gh-ship-comment-*.md")
+	if err != nil {
+		m.showToast("failed to create temp file: " + err.Error())
+		return nil
+	}
+	tmpPath := tmp.Name()
+	if initial != "" {
+		_, _ = tmp.WriteString(initial)
+	}
+	_ = tmp.Close()
+	cmd := conflictEditorCommand(tmpPath)
+	return tea.ExecProcess(cmd, func(err error) tea.Msg {
+		return commentEditorDoneMsg{target: target, path: tmpPath, err: err}
+	})
+}
+
 func conflictEditorCommand(filePath string) *exec.Cmd {
 	editor := strings.TrimSpace(os.Getenv("VISUAL"))
 	if editor == "" {
@@ -1804,7 +2461,7 @@ func (m *Model) openRerunModal() {
 	}
 }
 
-func (m *Model) handleRerunModalKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
+func (m *Model) handleRerunModalKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	scope, ok := m.ctrl.CurrentRerunScope()
 	if !ok || !scope.CanRerunAny() {
 		m.rerunModalOpen = false
@@ -1919,8 +2576,15 @@ func (m *Model) copyFullLog() {
 	m.showToast("copied the whole log")
 }
 
-// View renders the entire TUI frame.
-func (m *Model) View() string {
+// View renders the entire TUI frame as a Bubble Tea v2 View.
+func (m *Model) View() tea.View {
+	v := tea.NewView(m.renderFrame())
+	v.AltScreen = true
+	v.MouseMode = tea.MouseModeCellMotion
+	return v
+}
+
+func (m *Model) renderFrame() string {
 	w, h := m.width, m.height
 	if w <= 0 || h <= 0 {
 		w, h = 120, 36
@@ -1948,7 +2612,45 @@ func (m *Model) View() string {
 		m.repoRect = modalRect
 		return view
 	}
-	if m.inlineModalOpen {
+	if m.paletteOpen {
+		m.hits = m.hits[:0]
+		items := m.buildCommandPalette()
+		view, mr := RenderCommandPaletteModal(bg, items, m.paletteQuery, m.paletteIdx, w, h)
+		m.modalRect = mr
+		return view
+	}
+	if m.metaModalOpen {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			m.hits = m.hits[:0]
+			opts := buildMetaOptions(m.metaKind, m.ctrl.RepoMeta, p.PR.Author)
+			view, mr := RenderMetaPickerModal(bg, p, m.metaKind, opts, m.metaSelected, m.metaQuery, m.metaCursor, m.ctrl.RepoMetaLoading, m.ctrl.RepoMetaError, m.ctrl.PRMutating, w, h)
+			m.modalRect = mr
+			return view
+		}
+	}
+	if m.reactionModalOpen {
+		m.hits = m.hits[:0]
+		view, mr := RenderReactionModal(bg, m.reactionTitle, m.reactionExisting, m.reactionIdx, m.ctrl.PRMutating, w, h)
+		m.modalRect = mr
+		return view
+	}
+	if m.editModalOpen {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			m.hits = m.hits[:0]
+			view, mr := RenderEditCommentModal(bg, p.PR.Number, m.editBody, m.ctrl.PRMutating, w, h)
+			m.modalRect = mr
+			return view
+		}
+	}
+	if m.deleteModalOpen {
+		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
+			m.hits = m.hits[:0]
+			view, mr := RenderDeleteCommentModal(bg, p.PR.Number, m.deletePreview, m.ctrl.PRMutating, w, h)
+			m.modalRect = mr
+			return view
+		}
+	}
+	if m.inlineModalOpen && !(m.prTab == PRTabFiles && m.diffFileIdx >= 0) {
 		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
 			m.hits = m.hits[:0]
 			view, mr := RenderInlineCommentModal(bg, p, m.inlineTarget, m.inlineReplyThread, m.inlineCommentBody, m.inlineMode, m.ctrl.PRMutating, w, h)
@@ -1976,7 +2678,8 @@ func (m *Model) View() string {
 		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
 			m.hits = m.hits[:0]
 			selfPR := m.ctrl.CurrentUser != "" && strings.EqualFold(p.PR.Author, m.ctrl.CurrentUser)
-			view, mr := RenderReviewModal(bg, p, m.reviewEventIdx, m.reviewComment, len(m.draftComments[p.PR.Number]), selfPR, m.ctrl.PRMutating, w, h)
+			pendingCnt := m.ctrl.PendingReviewCount(p.PR.Number) + len(m.draftComments[p.PR.Number])
+			view, mr := RenderReviewModal(bg, p, m.reviewEventIdx, m.reviewComment, pendingCnt, selfPR, m.ctrl.PRMutating, w, h)
 			m.modalRect = mr
 			return view
 		}

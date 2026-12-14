@@ -716,3 +716,67 @@ func TestMergeStateStatusAndUpdateBranch(t *testing.T) {
 		t.Fatalf("expected PR #15 MergeStateStatus=CLEAN after update-branch, got %+v", afterPRs[0])
 	}
 }
+
+func TestParsePRDetailFileLevelThreadSubjectType(t *testing.T) {
+	raw := []byte(`{
+	  "data": {
+	    "repository": {
+	      "pullRequest": {
+	        "number": 42,
+	        "id": "PR_kwDO42",
+	        "reviewThreads": {
+	          "nodes": [
+	            {
+	              "id": "PRRT_file",
+	              "isResolved": false,
+	              "subjectType": "FILE",
+	              "path": "main.go",
+	              "line": 1,
+	              "diffSide": "RIGHT",
+	              "comments": {
+	                "nodes": [
+	                  {"fullDatabaseId": 999, "body": "File-level note", "createdAt": "2026-12-10T00:00:00Z", "author": {"login": "alice"}}
+	                ]
+	              }
+	            }
+	          ]
+	        }
+	      }
+	    }
+	  }
+	}`)
+	detail, err := ParsePRDetailGraphQL(raw)
+	if err != nil {
+		t.Fatalf("ParsePRDetailGraphQL error: %v", err)
+	}
+	if len(detail.Threads) != 1 || detail.Threads[0].SubjectType != "FILE" {
+		t.Fatalf("expected SubjectType=FILE on parsed thread, got %+v", detail.Threads)
+	}
+}
+
+func TestParsePRPulseGraphQL(t *testing.T) {
+	raw := []byte(`{
+	  "data": {
+	    "repository": {
+	      "pullRequest": {
+	        "id": "PR_kwDO15",
+	        "number": 15,
+	        "state": "OPEN",
+	        "isDraft": false,
+	        "reviewDecision": "APPROVED",
+	        "mergeable": "MERGEABLE",
+	        "mergeStateStatus": "CLEAN",
+	        "updatedAt": "2026-12-10T01:00:00Z",
+	        "headRefOid": "9a2d5ef"
+	      }
+	    }
+	  }
+	}`)
+	pulse, err := ParsePRPulseGraphQL(raw)
+	if err != nil {
+		t.Fatalf("ParsePRPulseGraphQL error: %v", err)
+	}
+	if pulse.NodeID != "PR_kwDO15" || pulse.Number != 15 || pulse.State != "open" || pulse.HeadSHA != "9a2d5ef" {
+		t.Fatalf("unexpected pulse result: %+v", pulse)
+	}
+}

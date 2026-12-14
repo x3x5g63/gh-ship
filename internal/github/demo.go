@@ -43,14 +43,21 @@ type demoRerun struct {
 
 // DemoClient serves an offline simulated GitHub API for acme/storefront.
 type DemoClient struct {
-	origin      time.Time
-	mu          sync.Mutex
-	prs         []demoPRState
-	comments    map[int][]PRComment
-	timeline    map[int][]PRTimelineItem
-	viewedFiles map[int]map[string]string
-	nextComment int64
-	reruns      map[int64]demoRerun
+	origin         time.Time
+	mu             sync.Mutex
+	prs            []demoPRState
+	comments       map[int][]PRComment
+	timeline       map[int][]PRTimelineItem
+	viewedFiles    map[int]map[string]string
+	labels         map[int][]PRLabel
+	assignees      map[int][]string
+	reviewRequests map[int][]string
+	pendingReviews map[int]*PendingReview
+	reactions      map[string]map[string]bool // subjectID -> content -> viewerReacted
+	repoLabels     []PRLabel
+	repoUsers      []RepoActor
+	nextComment    int64
+	reruns         map[int64]demoRerun
 }
 
 // NewDemoClient creates a DemoClient anchored at the given start time (defaults to now).
@@ -208,14 +215,47 @@ func NewDemoClient(started time.Time) *DemoClient {
 			"spec/models/order_total_spec.rb": "UNVIEWED",
 		},
 	}
+	repoLabels := []PRLabel{
+		{ID: "LA_demo_payments", Name: "payments", Color: "0e8a16", Description: "Checkout payment methods"},
+		{ID: "LA_demo_enhancement", Name: "enhancement", Color: "a2eeef", Description: "New user-facing feature"},
+		{ID: "LA_demo_checkout", Name: "checkout", Color: "1d76db", Description: "Checkout flow"},
+		{ID: "LA_demo_bug", Name: "bug", Color: "d73a4a", Description: "Calculation fix"},
+		{ID: "LA_demo_rebase", Name: "needs-rebase", Color: "fbca04", Description: "Conflicts with main"},
+		{ID: "LA_demo_maint", Name: "maintenance", Color: "cfd3d7", Description: "Routine update"},
+	}
+	repoUsers := []RepoActor{
+		{ID: "U_demo_mira", Login: "mira", Name: "Mira Chen"},
+		{ID: "U_demo_tomas", Login: "tomas", Name: "Tomas Novak"},
+		{ID: "U_demo_elena", Login: "elena", Name: "Elena Rostova"},
+	}
+	labels := map[int][]PRLabel{
+		15: {repoLabels[0], repoLabels[1]},
+		14: {repoLabels[2]},
+		13: {repoLabels[3], repoLabels[4]},
+	}
+	assignees := map[int][]string{
+		15: {"mira"},
+		14: {"mira"},
+		13: {"tomas"},
+	}
+	reviewRequests := map[int][]string{
+		15: {"tomas"},
+	}
 	return &DemoClient{
-		origin:      origin,
-		prs:         prs,
-		comments:    comments,
-		timeline:    timeline,
-		viewedFiles: viewedFiles,
-		nextComment: 5002,
-		reruns:      make(map[int64]demoRerun),
+		origin:         origin,
+		prs:            prs,
+		comments:       comments,
+		timeline:       timeline,
+		viewedFiles:    viewedFiles,
+		labels:         labels,
+		assignees:      assignees,
+		reviewRequests: reviewRequests,
+		pendingReviews: make(map[int]*PendingReview),
+		reactions:      make(map[string]map[string]bool),
+		repoLabels:     repoLabels,
+		repoUsers:      repoUsers,
+		nextComment:    5002,
+		reruns:         make(map[int64]demoRerun),
 	}
 }
 
@@ -357,6 +397,30 @@ func (d *DemoClient) Post(ctx context.Context, path string, payload any) (Respon
 		})
 		return Response{StatusCode: http.StatusOK, Body: []byte(fmt.Sprintf(`{"id":%d}`, d.nextComment))}, nil
 	}
+	// repos/{owner}/{repo}/pulls/{number}/requested_reviewers
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "requested_reviewers" {
+		num, _ := strconv.Atoi(parts[4])
+		raw, _ := json.Marshal(payload)
+		var req struct {
+			Reviewers []string `json:"reviewers"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		d.mu.Lock()
+		for _, login := range req.Reviewers {
+			exists := false
+			for _, cur := range d.reviewRequests[num] {
+				if strings.EqualFold(cur, login) {
+					exists = true
+					break
+				}
+			}
+			if !exists {
+				d.reviewRequests[num] = append(d.reviewRequests[num], login)
+			}
+		}
+		d.mu.Unlock()
+		return Response{StatusCode: http.StatusCreated, Body: []byte(`{}`)}, nil
+	}
 	// repos/{owner}/{repo}/actions/runs/{run_id}/rerun[-failed-jobs]
 	if len(parts) == 7 && parts[3] == "actions" && parts[4] == "runs" && (parts[6] == "rerun" || parts[6] == "rerun-failed-jobs") {
 		runID, err := strconv.ParseInt(parts[5], 10, 64)
@@ -378,6 +442,38 @@ func (d *DemoClient) Post(ctx context.Context, path string, payload any) (Respon
 		}
 		d.mu.Unlock()
 		return Response{StatusCode: http.StatusCreated, Body: []byte(`{}`)}, nil
+	}
+	return Response{StatusCode: http.StatusNotFound}, ErrNotFound
+}
+
+// Delete simulates GitHub REST DELETE requests (e.g. removing requested reviewers) in demo mode.
+func (d *DemoClient) Delete(ctx context.Context, path string, payload any) (Response, error) {
+	if err := ctx.Err(); err != nil {
+		return Response{}, err
+	}
+	bare := strings.TrimLeft(strings.Split(path, "?")[0], "/")
+	parts := strings.Split(bare, "/")
+	if len(parts) == 6 && parts[3] == "pulls" && parts[5] == "requested_reviewers" {
+		num, _ := strconv.Atoi(parts[4])
+		raw, _ := json.Marshal(payload)
+		var req struct {
+			Reviewers []string `json:"reviewers"`
+		}
+		_ = json.Unmarshal(raw, &req)
+		removeSet := make(map[string]bool, len(req.Reviewers))
+		for _, r := range req.Reviewers {
+			removeSet[strings.ToLower(r)] = true
+		}
+		d.mu.Lock()
+		var kept []string
+		for _, cur := range d.reviewRequests[num] {
+			if !removeSet[strings.ToLower(cur)] {
+				kept = append(kept, cur)
+			}
+		}
+		d.reviewRequests[num] = kept
+		d.mu.Unlock()
+		return Response{StatusCode: http.StatusOK, Body: []byte(`{}`)}, nil
 	}
 	return Response{StatusCode: http.StatusNotFound}, ErrNotFound
 }
@@ -452,6 +548,337 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 	if err := ctx.Err(); err != nil {
 		return Response{}, err
 	}
+	if strings.Contains(query, "assignableUsers") && strings.Contains(query, "labels(") {
+		d.mu.Lock()
+		lbs := append([]PRLabel(nil), d.repoLabels...)
+		usrs := append([]RepoActor(nil), d.repoUsers...)
+		d.mu.Unlock()
+		lNodes := make([]map[string]any, 0, len(lbs))
+		for _, l := range lbs {
+			lNodes = append(lNodes, map[string]any{"id": l.ID, "name": l.Name, "color": l.Color, "description": l.Description})
+		}
+		uNodes := make([]map[string]any, 0, len(usrs))
+		for _, u := range usrs {
+			uNodes = append(uNodes, map[string]any{"id": u.ID, "login": u.Login, "name": u.Name})
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"repository": map[string]any{
+					"labels":          map[string]any{"nodes": lNodes},
+					"assignableUsers": map[string]any{"nodes": uNodes},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "updatePullRequest") && strings.Contains(query, "labelIds") {
+		prID, _ := vars["pullRequestId"].(string)
+		num, _ := strconv.Atoi(strings.TrimPrefix(prID, "PR_demo_"))
+		wantIDs := toStringSlice(vars["labelIds"])
+		idSet := make(map[string]bool, len(wantIDs))
+		for _, id := range wantIDs {
+			idSet[id] = true
+		}
+		d.mu.Lock()
+		var next []PRLabel
+		for _, l := range d.repoLabels {
+			if idSet[l.ID] {
+				next = append(next, l)
+			}
+		}
+		d.labels[num] = next
+		d.mu.Unlock()
+		lNodes := make([]map[string]any, 0, len(next))
+		for _, l := range next {
+			lNodes = append(lNodes, map[string]any{"id": l.ID, "name": l.Name, "color": l.Color, "description": l.Description})
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"updatePullRequest": map[string]any{
+					"pullRequest": map[string]any{
+						"id":     prID,
+						"labels": map[string]any{"nodes": lNodes},
+					},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "updatePullRequest") && strings.Contains(query, "assigneeIds") {
+		prID, _ := vars["pullRequestId"].(string)
+		num, _ := strconv.Atoi(strings.TrimPrefix(prID, "PR_demo_"))
+		wantIDs := toStringSlice(vars["assigneeIds"])
+		idSet := make(map[string]bool, len(wantIDs))
+		for _, id := range wantIDs {
+			idSet[id] = true
+		}
+		d.mu.Lock()
+		var next []string
+		var aNodes []map[string]any
+		for _, u := range d.repoUsers {
+			if idSet[u.ID] {
+				next = append(next, u.Login)
+				aNodes = append(aNodes, map[string]any{"id": u.ID, "login": u.Login})
+			}
+		}
+		d.assignees[num] = next
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"updatePullRequest": map[string]any{
+					"pullRequest": map[string]any{
+						"id":        prID,
+						"assignees": map[string]any{"nodes": aNodes},
+					},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "addReaction") || strings.Contains(query, "removeReaction") {
+		add := strings.Contains(query, "addReaction") && !strings.Contains(query, "removeReaction")
+		subjectID, _ := vars["subjectId"].(string)
+		content, _ := vars["content"].(string)
+		d.mu.Lock()
+		if d.reactions[subjectID] == nil {
+			d.reactions[subjectID] = make(map[string]bool)
+		}
+		if add {
+			d.reactions[subjectID][content] = true
+		} else {
+			delete(d.reactions[subjectID], content)
+		}
+		groups := d.demoReactionGroupsLocked(subjectID)
+		d.mu.Unlock()
+		key := "removeReaction"
+		if add {
+			key = "addReaction"
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				key: map[string]any{"reactionGroups": groups},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "updateIssueComment") || strings.Contains(query, "updatePullRequestReviewComment") || strings.Contains(query, "updatePullRequestReview") {
+		id, _ := vars["id"].(string)
+		body, _ := vars["body"].(string)
+		d.mu.Lock()
+		for num := range d.timeline {
+			for i := range d.timeline[num] {
+				if d.timeline[num][i].ID == id {
+					d.timeline[num][i].Body = body
+				}
+			}
+		}
+		for num := range d.comments {
+			for i := range d.comments[num] {
+				if d.comments[num][i].NodeID == id || fmt.Sprintf("PRRC_demo_%d", d.comments[num][i].ID) == id {
+					d.comments[num][i].Body = body
+				}
+			}
+		}
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{"data": map[string]any{"ok": true}})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "deleteIssueComment") || strings.Contains(query, "deletePullRequestReviewComment") {
+		id, _ := vars["id"].(string)
+		d.mu.Lock()
+		for num := range d.timeline {
+			var kept []PRTimelineItem
+			for _, it := range d.timeline[num] {
+				if it.ID != id {
+					kept = append(kept, it)
+				}
+			}
+			d.timeline[num] = kept
+		}
+		for num := range d.comments {
+			var kept []PRComment
+			for _, c := range d.comments[num] {
+				if c.NodeID != id && fmt.Sprintf("PRRC_demo_%d", c.ID) != id {
+					kept = append(kept, c)
+				}
+			}
+			d.comments[num] = kept
+		}
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{"data": map[string]any{"deleteComment": map[string]any{"clientMutationId": "demo"}}})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "addPullRequestReview(") {
+		prID, _ := vars["prId"].(string)
+		num, _ := strconv.Atoi(strings.TrimPrefix(prID, "PR_demo_"))
+		ev, _ := vars["event"].(string)
+		body, _ := vars["body"].(string)
+		d.mu.Lock()
+		revID := fmt.Sprintf("PRR_demo_pending_%d", num)
+		state := "PENDING"
+		if ev != "" {
+			state = ev
+			for i := range d.prs {
+				if d.prs[i].number == num {
+					switch ev {
+					case ReviewApprove:
+						d.prs[i].reviewDecision = "APPROVED"
+					case ReviewRequestChanges:
+						d.prs[i].reviewDecision = "CHANGES_REQUESTED"
+					}
+					d.prs[i].updatedAt = demoISO(time.Now().UTC())
+				}
+			}
+			d.timeline[num] = append(d.timeline[num], PRTimelineItem{
+				Kind:      TimelineReview,
+				ID:        fmt.Sprintf("PRR_demo_%d", d.nextComment+1),
+				Actor:     "mira",
+				ActorRole: "OWNER",
+				Body:      body,
+				State:     evToState(ev),
+				CreatedAt: demoISO(time.Now().UTC()),
+			})
+			d.nextComment++
+		} else {
+			d.pendingReviews[num] = &PendingReview{ID: revID, Body: body}
+		}
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"addPullRequestReview": map[string]any{
+					"pullRequestReview": map[string]any{"id": revID, "state": state, "body": body},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "addPullRequestReviewThread(") {
+		prID, _ := vars["prId"].(string)
+		revID, _ := vars["reviewId"].(string)
+		num, _ := strconv.Atoi(strings.TrimPrefix(prID, "PR_demo_"))
+		if num == 0 && revID != "" {
+			num, _ = strconv.Atoi(strings.TrimPrefix(revID, "PRR_demo_pending_"))
+		}
+		pathStr, _ := vars["path"].(string)
+		body, _ := vars["body"].(string)
+		side, _ := vars["side"].(string)
+		if side == "" {
+			side = "RIGHT"
+		}
+		line := toInt(vars["line"])
+		startLine := toInt(vars["startLine"])
+		startSide, _ := vars["startSide"].(string)
+		d.mu.Lock()
+		d.nextComment++
+		if revID == "" {
+			revID = fmt.Sprintf("PRR_demo_pending_%d", num)
+		}
+		if d.pendingReviews[num] == nil {
+			d.pendingReviews[num] = &PendingReview{ID: revID}
+		}
+		thID := fmt.Sprintf("PRRT_demo_%d", d.nextComment)
+		now := demoISO(time.Now().UTC())
+		d.comments[num] = append(d.comments[num], PRComment{
+			ID:              d.nextComment,
+			NodeID:          fmt.Sprintf("PRRC_demo_%d", d.nextComment),
+			ThreadID:        thID,
+			PendingReviewID: revID,
+			State:           "PENDING",
+			SubjectType:     "LINE",
+			Path:            pathStr,
+			Side:            side,
+			Line:            line,
+			StartSide:       startSide,
+			StartLine:       startLine,
+			Author:          "mira",
+			Body:            body,
+			CreatedAt:       now,
+			Draft:           true,
+			ViewerDidAuthor: true,
+			ViewerCanUpdate: true,
+			ViewerCanDelete: true,
+			ViewerCanReact:  true,
+		})
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"addPullRequestReviewThread": map[string]any{
+					"thread": map[string]any{"id": thID},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "submitPullRequestReview(") {
+		revID, _ := vars["reviewId"].(string)
+		ev, _ := vars["event"].(string)
+		body, _ := vars["body"].(string)
+		num, _ := strconv.Atoi(strings.TrimPrefix(revID, "PRR_demo_pending_"))
+		d.mu.Lock()
+		var published []PRComment
+		for i := range d.comments[num] {
+			if d.comments[num][i].PendingReviewID == revID || d.comments[num][i].State == "PENDING" {
+				d.comments[num][i].State = "SUBMITTED"
+				d.comments[num][i].Draft = false
+				d.comments[num][i].PendingReviewID = ""
+				published = append(published, d.comments[num][i])
+			}
+		}
+		delete(d.pendingReviews, num)
+		for i := range d.prs {
+			if d.prs[i].number == num {
+				switch ev {
+				case ReviewApprove:
+					d.prs[i].reviewDecision = "APPROVED"
+				case ReviewRequestChanges:
+					d.prs[i].reviewDecision = "CHANGES_REQUESTED"
+				}
+				d.prs[i].updatedAt = demoISO(time.Now().UTC())
+			}
+		}
+		d.timeline[num] = append(d.timeline[num], PRTimelineItem{
+			Kind:      TimelineReview,
+			ID:        fmt.Sprintf("PRR_demo_%d", d.nextComment+1),
+			Actor:     "mira",
+			ActorRole: "OWNER",
+			Body:      body,
+			State:     evToState(ev),
+			CreatedAt: demoISO(time.Now().UTC()),
+			Comments:  published,
+		})
+		d.nextComment++
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"submitPullRequestReview": map[string]any{
+					"pullRequestReview": map[string]any{"id": revID, "state": evToState(ev), "body": body},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
+	if strings.Contains(query, "deletePullRequestReview(") {
+		revID, _ := vars["reviewId"].(string)
+		num, _ := strconv.Atoi(strings.TrimPrefix(revID, "PRR_demo_pending_"))
+		d.mu.Lock()
+		delete(d.pendingReviews, num)
+		var kept []PRComment
+		for _, c := range d.comments[num] {
+			if c.PendingReviewID != revID && c.State != "PENDING" {
+				kept = append(kept, c)
+			}
+		}
+		d.comments[num] = kept
+		d.mu.Unlock()
+		raw, _ := json.Marshal(map[string]any{
+			"data": map[string]any{
+				"deletePullRequestReview": map[string]any{
+					"pullRequestReview": map[string]any{"id": revID, "state": "DISMISSED"},
+				},
+			},
+		})
+		return Response{StatusCode: http.StatusOK, Body: raw}, nil
+	}
 	if strings.Contains(query, "unresolveReviewThread") || strings.Contains(query, "resolveReviewThread") {
 		resolve := !strings.Contains(query, "unresolveReviewThread")
 		threadID, _ := vars["threadId"].(string)
@@ -487,6 +914,7 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 	}
 	if strings.Contains(query, "addPullRequestReviewThreadReply") {
 		threadID, _ := vars["threadId"].(string)
+		revID, _ := vars["reviewId"].(string)
 		body, _ := vars["body"].(string)
 		d.mu.Lock()
 		defer d.mu.Unlock()
@@ -509,18 +937,32 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 		}
 		d.nextComment++
 		now := demoISO(time.Now().UTC())
+		state := "SUBMITTED"
+		isDraft := false
+		if revID != "" {
+			state = "PENDING"
+			isDraft = true
+		}
 		reply := PRComment{
-			ID:        d.nextComment,
-			ThreadID:  threadID,
-			Resolved:  base.Resolved,
-			Path:      base.Path,
-			Side:      base.Side,
-			Line:      base.Line,
-			StartSide: base.StartSide,
-			StartLine: base.StartLine,
-			Author:    "mira",
-			Body:      body,
-			CreatedAt: now,
+			ID:              d.nextComment,
+			NodeID:          fmt.Sprintf("PRRC_demo_%d", d.nextComment),
+			ThreadID:        threadID,
+			PendingReviewID: revID,
+			State:           state,
+			Resolved:        base.Resolved,
+			Path:            base.Path,
+			Side:            base.Side,
+			Line:            base.Line,
+			StartSide:       base.StartSide,
+			StartLine:       base.StartLine,
+			Author:          "mira",
+			Body:            body,
+			CreatedAt:       now,
+			Draft:           isDraft,
+			ViewerDidAuthor: true,
+			ViewerCanUpdate: true,
+			ViewerCanDelete: true,
+			ViewerCanReact:  true,
 		}
 		d.comments[foundNum] = append(d.comments[foundNum], reply)
 		raw, _ := json.Marshal(map[string]any{
@@ -626,13 +1068,14 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 		}
 		d.mu.Lock()
 		list := append([]PRComment(nil), d.comments[prNum]...)
+		nodes := d.buildDemoThreadNodesLocked(list)
 		d.mu.Unlock()
 		raw, _ := json.Marshal(map[string]any{
 			"data": map[string]any{
 				"repository": map[string]any{
 					"pullRequest": map[string]any{
 						"reviewThreads": map[string]any{
-							"nodes": buildDemoThreadNodes(list),
+							"nodes": nodes,
 						},
 					},
 				},
@@ -700,7 +1143,64 @@ func (d *DemoClient) GraphQL(ctx context.Context, query string, vars map[string]
 	return Response{StatusCode: http.StatusOK, Body: raw}, nil
 }
 
-func buildDemoThreadNodes(list []PRComment) []map[string]any {
+func (d *DemoClient) demoReactionGroupsLocked(subjectID string) []map[string]any {
+	cur := d.reactions[subjectID]
+	var out []map[string]any
+	for _, opt := range ReactionOptions {
+		cnt := 0
+		reacted := cur != nil && cur[opt.Content]
+		if reacted {
+			cnt = 1
+		}
+		out = append(out, map[string]any{
+			"content":          opt.Content,
+			"viewerHasReacted": reacted,
+			"reactors":         map[string]any{"totalCount": cnt},
+		})
+	}
+	return out
+}
+
+func toStringSlice(v any) []string {
+	switch s := v.(type) {
+	case []string:
+		return s
+	case []any:
+		out := make([]string, 0, len(s))
+		for _, item := range s {
+			if str, ok := item.(string); ok {
+				out = append(out, str)
+			}
+		}
+		return out
+	}
+	return nil
+}
+
+func toInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case float64:
+		return int(n)
+	}
+	return 0
+}
+
+func evToState(ev string) string {
+	switch ev {
+	case ReviewApprove:
+		return "APPROVED"
+	case ReviewRequestChanges:
+		return "CHANGES_REQUESTED"
+	default:
+		return "COMMENTED"
+	}
+}
+
+func (d *DemoClient) buildDemoThreadNodesLocked(list []PRComment) []map[string]any {
 	var order []string
 	grouped := make(map[string][]PRComment)
 	for _, c := range list {
@@ -719,16 +1219,46 @@ func buildDemoThreadNodes(list []PRComment) []map[string]any {
 		first := cs[0]
 		commentNodes := make([]map[string]any, 0, len(cs))
 		for _, c := range cs {
+			nodeID := c.NodeID
+			if nodeID == "" {
+				nodeID = fmt.Sprintf("PRRC_demo_%d", c.ID)
+			}
+			state := c.State
+			if state == "" {
+				if c.Draft {
+					state = "PENDING"
+				} else {
+					state = "SUBMITTED"
+				}
+			}
+			var revObj any
+			if c.PendingReviewID != "" {
+				revObj = map[string]any{"id": c.PendingReviewID}
+			}
+			isMine := c.Author == "mira"
 			commentNodes = append(commentNodes, map[string]any{
-				"fullDatabaseId": fmt.Sprintf("%d", c.ID),
-				"body":           c.Body,
-				"createdAt":      c.CreatedAt,
-				"author":         map[string]any{"login": c.Author},
+				"id":                nodeID,
+				"fullDatabaseId":    fmt.Sprintf("%d", c.ID),
+				"state":             state,
+				"pullRequestReview": revObj,
+				"viewerDidAuthor":   isMine,
+				"viewerCanUpdate":   isMine,
+				"viewerCanDelete":   isMine,
+				"viewerCanReact":    true,
+				"reactionGroups":    d.demoReactionGroupsLocked(nodeID),
+				"body":              c.Body,
+				"createdAt":         c.CreatedAt,
+				"author":            map[string]any{"login": c.Author},
 			})
+		}
+		subj := first.SubjectType
+		if subj == "" {
+			subj = "LINE"
 		}
 		nodes = append(nodes, map[string]any{
 			"id":                thID,
 			"isResolved":        first.Resolved,
+			"subjectType":       subj,
 			"path":              first.Path,
 			"line":              first.Line,
 			"originalLine":      first.Line,
@@ -761,81 +1291,26 @@ func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
 	for k, v := range d.viewedFiles[prNum] {
 		viewed[k] = v
 	}
-	d.mu.Unlock()
-	if !found {
-		return Response{StatusCode: http.StatusNotFound}, fmt.Errorf("pull request #%d not found", prNum)
+	prLabels := append([]PRLabel(nil), d.labels[prNum]...)
+	prAssignees := append([]string(nil), d.assignees[prNum]...)
+	prReqReviewers := append([]string(nil), d.reviewRequests[prNum]...)
+	var pendingNodes []map[string]any
+	if prRev := d.pendingReviews[prNum]; prRev != nil {
+		pendingNodes = append(pendingNodes, map[string]any{
+			"id":    prRev.ID,
+			"state": "PENDING",
+			"body":  prRev.Body,
+		})
 	}
-
-	var labels []map[string]any
-	var assignees []map[string]any
-	var reviewRequests []map[string]any
-	var latestReviews []map[string]any
-	var linkedIssues []map[string]any
-	milestone := map[string]any{"title": "v2.4 Checkout"}
-
-	switch prNum {
-	case 15:
-		assignees = []map[string]any{{"login": "mira"}}
-		labels = []map[string]any{
-			{"name": "payments", "color": "0e8a16", "description": "Checkout payment methods"},
-			{"name": "enhancement", "color": "a2eeef", "description": "New user-facing feature"},
-		}
-		reviewRequests = []map[string]any{
-			{"requestedReviewer": map[string]any{"__typename": "User", "login": "tomas"}},
-		}
-		linkedIssues = []map[string]any{
-			{"number": 412, "title": "Support Apple Pay on mobile checkout", "state": "OPEN", "url": demoWebURL + "/issues/412"},
-		}
-	case 14:
-		assignees = []map[string]any{{"login": "mira"}}
-		labels = []map[string]any{{"name": "checkout", "color": "1d76db", "description": "Checkout flow"}}
-		latestReviews = []map[string]any{{"author": map[string]any{"login": "tomas"}, "state": "APPROVED"}}
-		linkedIssues = []map[string]any{
-			{"number": 398, "title": "Gift card balance redemption", "state": "CLOSED", "url": demoWebURL + "/issues/398"},
-		}
-	case 13:
-		assignees = []map[string]any{{"login": "tomas"}}
-		labels = []map[string]any{
-			{"name": "bug", "color": "d73a4a", "description": "Calculation fix"},
-			{"name": "needs-rebase", "color": "fbca04", "description": "Conflicts with main"},
-		}
-		latestReviews = []map[string]any{{"author": map[string]any{"login": "mira"}, "state": "CHANGES_REQUESTED"}}
-	default:
-		labels = []map[string]any{{"name": "maintenance", "color": "cfd3d7", "description": "Routine update"}}
-	}
-
-	var fileNodes []map[string]any
-	for path, state := range viewed {
-		fileNodes = append(fileNodes, map[string]any{"path": path, "viewerViewedState": state})
-	}
-
-	commitCheck := "PENDING"
-	if pr.merged || pr.number == 11 {
-		commitCheck = "SUCCESS"
-	} else if pr.number == 13 {
-		commitCheck = "FAILURE"
-	}
-	shortSHA := pr.headSHA
-	if len(shortSHA) > 7 {
-		shortSHA = shortSHA[:7]
-	}
-	commitNodes := []map[string]any{
-		{
-			"commit": map[string]any{
-				"oid":               pr.headSHA,
-				"abbreviatedOid":    shortSHA,
-				"messageHeadline":   pr.title,
-				"committedDate":     pr.updatedAt,
-				"author":            map[string]any{"name": pr.author, "user": map[string]any{"login": pr.author}},
-				"statusCheckRollup": map[string]any{"state": commitCheck},
-			},
-		},
-	}
+	prID := fmt.Sprintf("PR_demo_%d", prNum)
+	prBodyReactions := d.demoReactionGroupsLocked(prID)
+	threadNodes := d.buildDemoThreadNodesLocked(comments)
 
 	tlNodes := make([]map[string]any, 0, len(timeline))
 	for _, it := range timeline {
 		switch it.Kind {
 		case TimelineComment:
+			isMine := it.Actor == "mira"
 			tlNodes = append(tlNodes, map[string]any{
 				"__typename":        "IssueComment",
 				"id":                it.ID,
@@ -843,6 +1318,11 @@ func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
 				"authorAssociation": it.ActorRole,
 				"body":              it.Body,
 				"createdAt":         it.CreatedAt,
+				"viewerDidAuthor":   isMine,
+				"viewerCanUpdate":   isMine,
+				"viewerCanDelete":   isMine,
+				"viewerCanReact":    true,
+				"reactionGroups":    d.demoReactionGroupsLocked(it.ID),
 			})
 		case TimelineReview:
 			var rComments []map[string]any
@@ -859,6 +1339,7 @@ func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
 					"author":            map[string]any{"login": rc.Author},
 				})
 			}
+			isMine := it.Actor == "mira"
 			tlNodes = append(tlNodes, map[string]any{
 				"__typename":        "PullRequestReview",
 				"id":                it.ID,
@@ -867,6 +1348,11 @@ func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
 				"body":              it.Body,
 				"state":             it.State,
 				"createdAt":         it.CreatedAt,
+				"viewerDidAuthor":   isMine,
+				"viewerCanUpdate":   isMine,
+				"viewerCanDelete":   false,
+				"viewerCanReact":    true,
+				"reactionGroups":    d.demoReactionGroupsLocked(it.ID),
 				"comments":          map[string]any{"nodes": rComments},
 			})
 		case TimelineCommit:
@@ -935,16 +1421,81 @@ func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
 			})
 		}
 	}
+	d.mu.Unlock()
+	if !found {
+		return Response{StatusCode: http.StatusNotFound}, fmt.Errorf("pull request #%d not found", prNum)
+	}
+
+	var labels []map[string]any
+	for _, lb := range prLabels {
+		labels = append(labels, map[string]any{"id": lb.ID, "name": lb.Name, "color": lb.Color, "description": lb.Description})
+	}
+	var assignees []map[string]any
+	for _, a := range prAssignees {
+		assignees = append(assignees, map[string]any{"login": a})
+	}
+	var reviewRequests []map[string]any
+	for _, rr := range prReqReviewers {
+		reviewRequests = append(reviewRequests, map[string]any{"requestedReviewer": map[string]any{"__typename": "User", "login": rr}})
+	}
+	var latestReviews []map[string]any
+	var linkedIssues []map[string]any
+	milestone := map[string]any{"title": "v2.4 Checkout"}
+
+	switch prNum {
+	case 15:
+		linkedIssues = []map[string]any{
+			{"number": 412, "title": "Support Apple Pay on mobile checkout", "state": "OPEN", "url": demoWebURL + "/issues/412"},
+		}
+	case 14:
+		latestReviews = []map[string]any{{"author": map[string]any{"login": "tomas"}, "state": "APPROVED"}}
+		linkedIssues = []map[string]any{
+			{"number": 398, "title": "Gift card balance redemption", "state": "CLOSED", "url": demoWebURL + "/issues/398"},
+		}
+	case 13:
+		latestReviews = []map[string]any{{"author": map[string]any{"login": "mira"}, "state": "CHANGES_REQUESTED"}}
+	}
+
+	var fileNodes []map[string]any
+	for path, state := range viewed {
+		fileNodes = append(fileNodes, map[string]any{"path": path, "viewerViewedState": state})
+	}
+
+	commitCheck := "PENDING"
+	if pr.merged || pr.number == 11 {
+		commitCheck = "SUCCESS"
+	} else if pr.number == 13 {
+		commitCheck = "FAILURE"
+	}
+	shortSHA := pr.headSHA
+	if len(shortSHA) > 7 {
+		shortSHA = shortSHA[:7]
+	}
+	commitNodes := []map[string]any{
+		{
+			"commit": map[string]any{
+				"oid":               pr.headSHA,
+				"abbreviatedOid":    shortSHA,
+				"messageHeadline":   pr.title,
+				"committedDate":     pr.updatedAt,
+				"author":            map[string]any{"name": pr.author, "user": map[string]any{"login": pr.author}},
+				"statusCheckRollup": map[string]any{"state": commitCheck},
+			},
+		},
+	}
 
 	raw, _ := json.Marshal(map[string]any{
 		"data": map[string]any{
 			"repository": map[string]any{
 				"pullRequest": map[string]any{
-					"id":                      fmt.Sprintf("PR_demo_%d", pr.number),
+					"id":                      prID,
 					"number":                  pr.number,
 					"updatedAt":               pr.updatedAt,
 					"headRefOid":              pr.headSHA,
 					"authorAssociation":       "OWNER",
+					"viewerCanReact":          true,
+					"reactionGroups":          prBodyReactions,
+					"pendingReviews":          map[string]any{"nodes": pendingNodes},
 					"assignees":               map[string]any{"nodes": assignees},
 					"labels":                  map[string]any{"nodes": labels},
 					"milestone":               milestone,
@@ -953,7 +1504,7 @@ func (d *DemoClient) prDetailGraphQLJSON(prNum int) (Response, error) {
 					"latestReviews":           map[string]any{"nodes": latestReviews},
 					"commits":                 map[string]any{"nodes": commitNodes},
 					"files":                   map[string]any{"nodes": fileNodes},
-					"reviewThreads":           map[string]any{"nodes": buildDemoThreadNodes(comments)},
+					"reviewThreads":           map[string]any{"nodes": threadNodes},
 					"timelineItems":           map[string]any{"nodes": tlNodes},
 				},
 			},

@@ -73,20 +73,29 @@ func ParsePatchLines(patch string) []PatchLine {
 	return out
 }
 
-// PRComment represents an existing or drafted inline diff comment on a pull request.
+// PRComment represents an existing or pending inline diff comment on a pull request.
 type PRComment struct {
-	ID        int64
-	ThreadID  string
-	Resolved  bool
-	Path      string
-	Side      string // "RIGHT" or "LEFT"
-	Line      int
-	StartSide string
-	StartLine int
-	Author    string
-	Body      string
-	CreatedAt string
-	Draft     bool
+	ID              int64
+	NodeID          string
+	ThreadID        string
+	PendingReviewID string
+	State           string // "PENDING" or "SUBMITTED"
+	Resolved        bool
+	SubjectType     string // "LINE" or "FILE"
+	Path            string
+	Side            string // "RIGHT" or "LEFT"
+	Line            int
+	StartSide       string
+	StartLine       int
+	Author          string
+	Body            string
+	CreatedAt       string
+	Draft           bool
+	Reactions       []Reaction
+	ViewerDidAuthor bool
+	ViewerCanUpdate bool
+	ViewerCanDelete bool
+	ViewerCanReact  bool
 }
 
 // MergeCommentThreads enriches REST PR comments with GraphQL review thread IDs and resolution state.
@@ -107,8 +116,18 @@ func MergeCommentThreads(rest []PRComment, threads []PRComment) []PRComment {
 	seen := make(map[int64]bool, len(rest))
 	for _, rc := range rest {
 		if tc, ok := byID[rc.ID]; ok {
+			rc.NodeID = tc.NodeID
 			rc.ThreadID = tc.ThreadID
+			rc.PendingReviewID = tc.PendingReviewID
+			rc.State = tc.State
 			rc.Resolved = tc.Resolved
+			rc.SubjectType = tc.SubjectType
+			rc.Draft = rc.Draft || tc.Draft || tc.State == "PENDING"
+			rc.Reactions = tc.Reactions
+			rc.ViewerDidAuthor = tc.ViewerDidAuthor
+			rc.ViewerCanUpdate = tc.ViewerCanUpdate
+			rc.ViewerCanDelete = tc.ViewerCanDelete
+			rc.ViewerCanReact = tc.ViewerCanReact
 			if rc.Line == 0 && tc.Line > 0 {
 				rc.Line = tc.Line
 			}

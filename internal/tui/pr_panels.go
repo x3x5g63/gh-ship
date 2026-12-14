@@ -2,10 +2,11 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
@@ -265,7 +266,7 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 
 	// Row 1: PR Title + concise lifecycle / readiness headline.
 	headline := lifecycle
-	var headColor lipgloss.TerminalColor = ColorDim
+	var headColor color.Color = ColorDim
 	switch {
 	case p.PR.Mergeable == "CONFLICTING":
 		headline = "⚡ merge conflict"

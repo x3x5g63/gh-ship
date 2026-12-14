@@ -1,0 +1,9 @@
+ @@ -12,9 +12,14 @@ class OrderTotal
+   12    def total                                              │   12    def total                                              
+   13 -    subtotal + shipping                                  │   13 +    subtotal + shipping + vat_amount                     
+                                                                │   14 +  end                                                    
+                                                                │   15 +                                                         
+                                                                │   16 +  def vat_amount                                         
+                                                                │   17 +    (subtotal * 0.21).round(2)                           
+   14    end                                                    │   18    end                                                    
+   15  end                                                      │   19  end                                                      

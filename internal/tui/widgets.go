@@ -1,17 +1,18 @@
 package tui
 
 import (
+	"image/color"
 	"math"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/x3x5g63/gh-ship/internal/app"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
 // RenderPanel draws a single-line framed box with title, note, and corner embedded in the top border.
-func RenderPanel(title, note, corner string, cornerColor lipgloss.TerminalColor, width, height int, focused bool, borderColor lipgloss.TerminalColor, body string) string {
+func RenderPanel(title, note, corner string, cornerColor color.Color, width, height int, focused bool, borderColor color.Color, body string) string {
 	if width < 4 || height < 3 {
 		return ""
 	}
@@ -55,7 +56,7 @@ func RenderPanel(title, note, corner string, cornerColor lipgloss.TerminalColor,
 	return renderBoxedPanel(leftLabel, rightLabel, width, height, focused, borderColor, body)
 }
 
-func renderBoxedPanel(leftLabel, rightLabel string, width, height int, focused bool, borderColor lipgloss.TerminalColor, body string) string {
+func renderBoxedPanel(leftLabel, rightLabel string, width, height int, focused bool, borderColor color.Color, body string) string {
 	if width < 4 || height < 3 {
 		return ""
 	}
@@ -136,7 +137,7 @@ func RenderToggle(key, label string, checked, active bool) string {
 }
 
 // RenderEtaBar renders the block progress bar with uncertainty band and usual tick marker.
-func RenderEtaBar(cells int, active bool, elapsed, typical, low, high float64, fillColor lipgloss.TerminalColor, animTick int) string {
+func RenderEtaBar(cells int, active bool, elapsed, typical, low, high float64, fillColor color.Color, animTick int) string {
 	if cells < 4 {
 		cells = 4
 	}

@@ -8,7 +8,7 @@ import (
 	"runtime/debug"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/x3x5g63/gh-ship/internal/app"
 	"github.com/x3x5g63/gh-ship/internal/github"
 	"github.com/x3x5g63/gh-ship/internal/state"
@@ -104,11 +104,7 @@ func main() {
 		},
 	})
 
-	prog := tea.NewProgram(
-		tui.NewModel(ctrl),
-		tea.WithAltScreen(),
-		tea.WithMouseCellMotion(),
-	)
+	prog := tea.NewProgram(tui.NewModel(ctrl))
 	if _, err := prog.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "gh-ship: %v\n", err)
 		os.Exit(1)

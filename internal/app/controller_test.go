@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/x3x5g63/gh-ship/internal/github"
 	"github.com/x3x5g63/gh-ship/internal/gitworktree"
 )

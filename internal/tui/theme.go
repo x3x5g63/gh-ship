@@ -2,11 +2,12 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
@@ -38,7 +39,7 @@ var (
 var spinnerFrames = []string{"⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"}
 
 // StateColor returns the semantic ANSI color for a GitHub state.
-func StateColor(state string) lipgloss.TerminalColor {
+func StateColor(state string) color.Color {
 	switch state {
 	case "success":
 		return ColorOK

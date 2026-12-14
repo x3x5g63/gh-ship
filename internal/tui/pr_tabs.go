@@ -5,7 +5,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
@@ -112,6 +112,18 @@ func formatRoleBadge(assoc string) string {
 	}
 }
 
+type convCardTarget struct {
+	Offset    int
+	Kind      string // "pr", "issue", "review"
+	SubjectID string
+	Title     string
+	Body      string
+	CanEdit   bool
+	CanDelete bool
+	CanReact  bool
+	Reactions []github.Reaction
+}
+
 func (m *Model) renderPRConversationPanel(rect Rect, p github.PRPipeline, detail github.PRDetail, hasDetail bool, showInlineMeta bool, hits *[]Hitbox) string {
 	innerW := max(12, rect.W-2)
 	innerH := max(3, rect.H-2)
@@ -166,6 +178,8 @@ func (m *Model) renderPRConversationPanel(rect Rect, p github.PRPipeline, detail
 	}
 
 	var rows []string
+	var blockOffsets []int
+	var convCards []convCardTarget
 	textW := max(12, innerW-3)
 
 	if showInlineMeta && hasDetail {
@@ -201,15 +215,33 @@ func (m *Model) renderPRConversationPanel(rect Rect, p github.PRPipeline, detail
 	}
 
 	// PR Description card
+	descIdx := len(convCards)
+	descOffset := len(rows)
+	blockOffsets = append(blockOffsets, descOffset)
+	if hasDetail {
+		convCards = append(convCards, convCardTarget{
+			Offset:    descOffset,
+			Kind:      "pr",
+			SubjectID: detail.NodeID,
+			Title:     fmt.Sprintf("#%d %s", p.PR.Number, p.PR.Title),
+			Body:      p.PR.Body,
+			CanReact:  detail.ViewerCanReact || detail.NodeID != "",
+			Reactions: detail.BodyReactions,
+		})
+	}
 	roleStr := ""
 	if hasDetail {
 		if role := formatRoleBadge(detail.AuthorAssociation); role != "" {
 			roleStr = " [" + role + "]"
 		}
 	}
+	descLead := " "
+	if m.convCardIdx == descIdx && m.focusPanel == "log" && hasDetail {
+		descLead = StyleAccentBd.Render("▎")
+	}
 	descHdr := fmt.Sprintf(" @%s%s · %s → %s · updated %s", p.PR.Author, roleStr, p.PR.HeadRef, p.PR.BaseRef, FormatAgo(p.PR.UpdatedAt, now))
 	rows = append(rows,
-		" "+StyleBold.Render(TruncateText(p.PR.Title, innerW-2)),
+		descLead+StyleBold.Render(TruncateText(p.PR.Title, innerW-2)),
 		StyleInfo.Render(TruncateText(descHdr, innerW-1)),
 		StyleDim.Render(strings.Repeat("─", innerW)),
 	)
@@ -219,6 +251,11 @@ func (m *Model) renderPRConversationPanel(rect Rect, p github.PRPipeline, detail
 	} else {
 		for _, seg := range RenderMarkdown(body, textW) {
 			rows = append(rows, " "+seg)
+		}
+	}
+	if hasDetail {
+		if rLine := formatReactionsLine(detail.BodyReactions); rLine != "" {
+			rows = append(rows, " "+rLine)
 		}
 	}
 
@@ -234,29 +271,70 @@ func (m *Model) renderPRConversationPanel(rect Rect, p github.PRPipeline, detail
 			ago := FormatAgo(it.CreatedAt, now)
 			switch it.Kind {
 			case github.TimelineComment:
+				cIdx := len(convCards)
+				cOff := len(rows)
+				blockOffsets = append(blockOffsets, cOff)
+				convCards = append(convCards, convCardTarget{
+					Offset:    cOff,
+					Kind:      "issue",
+					SubjectID: it.ID,
+					Title:     fmt.Sprintf("comment by @%s", it.Actor),
+					Body:      it.Body,
+					CanEdit:   it.ViewerCanUpdate || (it.ViewerDidAuthor && it.ID != ""),
+					CanDelete: it.ViewerCanDelete || (it.ViewerDidAuthor && it.ID != ""),
+					CanReact:  it.ViewerCanReact || it.ID != "",
+					Reactions: it.Reactions,
+				})
+				barStyle := StyleInfo
+				if m.convCardIdx == cIdx && m.focusPanel == "log" {
+					barStyle = StyleAccentBd
+				}
 				rBadge := ""
 				if role := formatRoleBadge(it.ActorRole); role != "" {
 					rBadge = " [" + role + "]"
 				}
 				hdr := fmt.Sprintf("💬 @%s%s · %s", it.Actor, rBadge, ago)
-				rows = append(rows, " "+StyleInfo.Bold(true).Render(TruncateText(hdr, innerW-2)))
+				rows = append(rows, barStyle.Render("▎")+" "+barStyle.Bold(true).Render(TruncateText(hdr, innerW-3)))
 				for _, seg := range RenderMarkdown(it.Body, max(10, textW-2)) {
-					rows = append(rows, "   "+seg)
+					rows = append(rows, barStyle.Render("▎")+" "+seg)
+				}
+				if rLine := formatReactionsLine(it.Reactions); rLine != "" {
+					rows = append(rows, barStyle.Render("▎")+" "+rLine)
 				}
 				rows = append(rows, "")
 			case github.TimelineReview:
+				cIdx := len(convCards)
+				cOff := len(rows)
+				blockOffsets = append(blockOffsets, cOff)
+				convCards = append(convCards, convCardTarget{
+					Offset:    cOff,
+					Kind:      "review",
+					SubjectID: it.ID,
+					Title:     fmt.Sprintf("review by @%s", it.Actor),
+					Body:      it.Body,
+					CanEdit:   it.ViewerCanUpdate || (it.ViewerDidAuthor && it.ID != ""),
+					CanReact:  it.ViewerCanReact || it.ID != "",
+					Reactions: it.Reactions,
+				})
 				glyph, stLbl, stStyle := reviewStateDisplay(it.State)
+				barStyle := stStyle
+				if m.convCardIdx == cIdx && m.focusPanel == "log" {
+					barStyle = StyleAccentBd
+				}
 				hdr := fmt.Sprintf("%s @%s %s · %s", glyph, it.Actor, stLbl, ago)
-				rows = append(rows, " "+stStyle.Bold(true).Render(TruncateText(hdr, innerW-2)))
+				rows = append(rows, barStyle.Render("▎")+" "+stStyle.Bold(true).Render(TruncateText(hdr, innerW-3)))
 				if strings.TrimSpace(it.Body) != "" {
 					for _, seg := range RenderMarkdown(it.Body, max(10, textW-2)) {
-						rows = append(rows, "   "+seg)
+						rows = append(rows, barStyle.Render("▎")+" "+seg)
 					}
 				}
 				for _, rc := range it.Comments {
 					lineLbl := fmt.Sprintf("%s:L%d", rc.Path, rc.Line)
 					snippet := strings.ReplaceAll(strings.TrimSpace(rc.Body), "\n", " ")
-					rows = append(rows, "   "+StyleDim.Render("↳ ")+StyleAccent.Render(TruncateText(lineLbl, max(10, innerW/2)))+" "+StyleText.Render(TruncateText(snippet, max(10, innerW-len(lineLbl)-8))))
+					rows = append(rows, barStyle.Render("▎")+" "+StyleDim.Render("↳ ")+StyleAccent.Render(TruncateText(lineLbl, max(10, innerW/2)))+" "+StyleText.Render(TruncateText(snippet, max(10, innerW-len(lineLbl)-8))))
+				}
+				if rLine := formatReactionsLine(it.Reactions); rLine != "" {
+					rows = append(rows, barStyle.Render("▎")+" "+rLine)
 				}
 				rows = append(rows, "")
 			case github.TimelineCommit:
@@ -284,11 +362,21 @@ func (m *Model) renderPRConversationPanel(rect Rect, p github.PRPipeline, detail
 		}
 	}
 
+	// Pending Review banner (when viewer has an unsubmitted native GitHub pending review)
+	pendingCount := c.PendingReviewCount(p.PR.Number)
+	if (hasDetail && detail.PendingReview != nil) || pendingCount > 0 {
+		rows = append(rows, StyleAccent.Render("▎")+" "+StyleAccentBd.Render(fmt.Sprintf("⏳ Pending review (%d comment(s)) — press [A] to submit or discard", pendingCount)))
+		rows = append(rows, "")
+	}
+
 	// Bottom Checks & Merge Readiness Card (like GitHub's Conversation footer box)
+	blockOffsets = append(blockOffsets, len(rows))
 	rows = append(rows, StyleDim.Render(strings.Repeat("─", innerW)))
 	rows = append(rows, m.renderConversationReadinessBox(p, innerW)...)
 
 	viewH := max(1, innerH-1)
+	m.convBlockOffsets = blockOffsets
+	m.convCards = convCards
 	m.lastConvRows = len(rows)
 	m.lastConvViewH = viewH
 	m.convScroll = clampInt(m.convScroll, 0, max(0, len(rows)-viewH))

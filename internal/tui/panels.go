@@ -2,11 +2,12 @@ package tui
 
 import (
 	"fmt"
+	"image/color"
 	"math"
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/x3x5g63/gh-ship/internal/app"
 	"github.com/x3x5g63/gh-ship/internal/github"
@@ -45,6 +46,7 @@ const (
 	HitOpenGitHub
 	HitToggleWrap
 	HitToggleTall
+	HitToggleDiffSplit
 	HitFollowEnd
 	HitFocusPanel
 	HitDismissModal
@@ -444,7 +446,7 @@ func (m *Model) renderBuildsPanel(rect Rect, hits *[]Hitbox) string {
 	return RenderPanel("runs", note, corner, ColorDim, rect.W, rect.H, m.focusPanel == "builds", nil, visible)
 }
 
-func (m *Model) headlineAndBasis() (headline, basis string, headColor lipgloss.TerminalColor) {
+func (m *Model) headlineAndBasis() (headline, basis string, headColor color.Color) {
 	c := m.ctrl
 	build, ok := c.SelectedBuild()
 	if !ok {

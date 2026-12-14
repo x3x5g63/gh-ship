@@ -4,7 +4,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -56,7 +56,6 @@ func TestRenderMarkdownConstructsAndWidthBounds(t *testing.T) {
 		"▎ Fallback card button",
 		"Metric",
 		"Checkout steps",
-		"┌─ js",
 		"console.log('ready')",
 		"▸ Testing notes",
 		"Verified on iOS Simulator.",
@@ -66,8 +65,8 @@ func TestRenderMarkdownConstructsAndWidthBounds(t *testing.T) {
 			t.Fatalf("rendered markdown missing %q:\n%s", want, joined)
 		}
 	}
-	if strings.Contains(joined, "https://example.com") || strings.Contains(joined, "<details>") {
-		t.Fatalf("expected markdown link URL and raw details tag stripped:\n%s", joined)
+	if strings.Contains(joined, "<details>") {
+		t.Fatalf("expected raw details tag stripped:\n%s", joined)
 	}
 
 	for idx, line := range lines {

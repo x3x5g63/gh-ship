@@ -201,6 +201,7 @@ const PRReviewThreadsGraphQLQuery = `query($owner: String!, $name: String!, $num
         nodes {
           id
           isResolved
+          subjectType
           path
           line
           originalLine
@@ -210,7 +211,15 @@ const PRReviewThreadsGraphQLQuery = `query($owner: String!, $name: String!, $num
           startDiffSide
           comments(first: 20) {
             nodes {
+              id
               fullDatabaseId
+              state
+              pullRequestReview { id }
+              viewerDidAuthor
+              viewerCanUpdate
+              viewerCanDelete
+              viewerCanReact
+              reactionGroups { content viewerHasReacted reactors { totalCount } }
               body
               createdAt
               author { login }
@@ -236,14 +245,167 @@ const UnresolveReviewThreadMutation = `mutation($threadId: ID!) {
   }
 }`
 
-// AddPullRequestReviewThreadReplyMutation posts a reply to an existing PR review thread.
-const AddPullRequestReviewThreadReplyMutation = `mutation($threadId: ID!, $body: String!) {
-  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, body: $body}) {
+// AddPullRequestReviewThreadReplyMutation posts a reply to an existing PR review thread (optionally inside a pending review).
+const AddPullRequestReviewThreadReplyMutation = `mutation($threadId: ID!, $reviewId: ID, $body: String!) {
+  addPullRequestReviewThreadReply(input: {pullRequestReviewThreadId: $threadId, pullRequestReviewId: $reviewId, body: $body}) {
     comment {
+      id
       fullDatabaseId
+      state
       body
       createdAt
       author { login }
+    }
+  }
+}`
+
+// AddPullRequestReviewMutation creates a pending review (when event is omitted) or submits a review immediately.
+const AddPullRequestReviewMutation = `mutation($prId: ID!, $event: PullRequestReviewEvent, $body: String) {
+  addPullRequestReview(input: {pullRequestId: $prId, event: $event, body: $body}) {
+    pullRequestReview {
+      id
+      state
+      body
+    }
+  }
+}`
+
+// AddPullRequestReviewThreadMutation creates a line/range/file review thread inside a pending review (or opens one).
+const AddPullRequestReviewThreadMutation = `mutation(
+  $prId: ID,
+  $reviewId: ID,
+  $path: String!,
+  $body: String!,
+  $subjectType: PullRequestReviewThreadSubjectType!,
+  $line: Int,
+  $side: DiffSide,
+  $startLine: Int,
+  $startSide: DiffSide
+) {
+  addPullRequestReviewThread(input: {
+    pullRequestId: $prId
+    pullRequestReviewId: $reviewId
+    path: $path
+    body: $body
+    subjectType: $subjectType
+    line: $line
+    side: $side
+    startLine: $startLine
+    startSide: $startSide
+  }) {
+    thread {
+      id
+      isResolved
+      subjectType
+      path
+      line
+      originalLine
+      diffSide
+      startLine
+      originalStartLine
+      startDiffSide
+      comments(first: 20) {
+        nodes {
+          id
+          fullDatabaseId
+          state
+          pullRequestReview { id }
+          body
+          createdAt
+          author { login }
+        }
+      }
+    }
+  }
+}`
+
+// SubmitPullRequestReviewMutation submits the viewer's pending review with an event and summary body.
+const SubmitPullRequestReviewMutation = `mutation($reviewId: ID!, $event: PullRequestReviewEvent!, $body: String) {
+  submitPullRequestReview(input: {pullRequestReviewId: $reviewId, event: $event, body: $body}) {
+    pullRequestReview { id state body }
+  }
+}`
+
+// DeletePullRequestReviewMutation discards the viewer's pending review and all its pending comments.
+const DeletePullRequestReviewMutation = `mutation($reviewId: ID!) {
+  deletePullRequestReview(input: {pullRequestReviewId: $reviewId}) {
+    pullRequestReview { id state }
+  }
+}`
+
+// SetPRLabelsMutation replaces a pull request's label set in a single atomic mutation.
+const SetPRLabelsMutation = `mutation($pullRequestId: ID!, $labelIds: [ID!]!) {
+  updatePullRequest(input: {pullRequestId: $pullRequestId, labelIds: $labelIds}) {
+    pullRequest {
+      id
+      labels(first: 100) { nodes { id name color description } }
+    }
+  }
+}`
+
+// SetPRAssigneesMutation replaces a pull request's assignees in a single atomic mutation.
+const SetPRAssigneesMutation = `mutation($pullRequestId: ID!, $assigneeIds: [ID!]!) {
+  updatePullRequest(input: {pullRequestId: $pullRequestId, assigneeIds: $assigneeIds}) {
+    pullRequest {
+      id
+      assignees(first: 100) { nodes { id login } }
+    }
+  }
+}`
+
+// UpdateIssueCommentMutation edits an existing PR conversation comment.
+const UpdateIssueCommentMutation = `mutation($id: ID!, $body: String!) {
+  updateIssueComment(input: {id: $id, body: $body}) {
+    issueComment { id body }
+  }
+}`
+
+// UpdateReviewCommentMutation edits an existing PR review thread comment.
+const UpdateReviewCommentMutation = `mutation($id: ID!, $body: String!) {
+  updatePullRequestReviewComment(input: {pullRequestReviewCommentId: $id, body: $body}) {
+    pullRequestReviewComment { id body }
+  }
+}`
+
+// UpdateReviewMutation edits an existing PR review body.
+const UpdateReviewMutation = `mutation($id: ID!, $body: String!) {
+  updatePullRequestReview(input: {pullRequestReviewId: $id, body: $body}) {
+    pullRequestReview { id body }
+  }
+}`
+
+// DeleteIssueCommentMutation deletes an issue/PR conversation comment.
+const DeleteIssueCommentMutation = `mutation($id: ID!) {
+  deleteIssueComment(input: {id: $id}) { clientMutationId }
+}`
+
+// DeleteReviewCommentMutation deletes a PR review thread comment.
+const DeleteReviewCommentMutation = `mutation($id: ID!) {
+  deletePullRequestReviewComment(input: {id: $id}) { clientMutationId }
+}`
+
+// AddReactionMutation adds an emoji reaction to any reactable subject node ID.
+const AddReactionMutation = `mutation($subjectId: ID!, $content: ReactionContent!) {
+  addReaction(input: {subjectId: $subjectId, content: $content}) {
+    reactionGroups { content viewerHasReacted reactors { totalCount } }
+  }
+}`
+
+// RemoveReactionMutation removes an emoji reaction from any reactable subject node ID.
+const RemoveReactionMutation = `mutation($subjectId: ID!, $content: ReactionContent!) {
+  removeReaction(input: {subjectId: $subjectId, content: $content}) {
+    reactionGroups { content viewerHasReacted reactors { totalCount } }
+  }
+}`
+
+// RepoMetadataGraphQLQuery fetches repository labels and assignable users for pickers.
+const RepoMetadataGraphQLQuery = `query($owner: String!, $name: String!) {
+  repository(owner: $owner, name: $name) {
+    labels(first: 100, orderBy: {field: NAME, direction: ASC}) {
+      nodes { id name color description }
+    }
+    assignableUsers(first: 100) {
+      nodes { id login name }
     }
   }
 }`
@@ -285,11 +447,16 @@ const PRDetailGraphQLQuery = `query($owner: String!, $name: String!, $number: In
       updatedAt
       headRefOid
       authorAssociation
+      viewerCanReact
+      reactionGroups { content viewerHasReacted reactors { totalCount } }
+      pendingReviews: reviews(first: 5, states: [PENDING]) {
+        nodes { id state body }
+      }
       assignees(first: 20) {
         nodes { login }
       }
       labels(first: 20) {
-        nodes { name color description }
+        nodes { id name color description }
       }
       milestone { title }
       closingIssuesReferences(first: 10) {
@@ -332,6 +499,7 @@ const PRDetailGraphQLQuery = `query($owner: String!, $name: String!, $number: In
         nodes {
           id
           isResolved
+          subjectType
           path
           line
           originalLine
@@ -341,7 +509,15 @@ const PRDetailGraphQLQuery = `query($owner: String!, $name: String!, $number: In
           startDiffSide
           comments(first: 30) {
             nodes {
+              id
               fullDatabaseId
+              state
+              pullRequestReview { id }
+              viewerDidAuthor
+              viewerCanUpdate
+              viewerCanDelete
+              viewerCanReact
+              reactionGroups { content viewerHasReacted reactors { totalCount } }
               body
               createdAt
               author { login }
@@ -369,6 +545,11 @@ const PRDetailGraphQLQuery = `query($owner: String!, $name: String!, $number: In
             authorAssociation
             body
             createdAt
+            viewerDidAuthor
+            viewerCanUpdate
+            viewerCanDelete
+            viewerCanReact
+            reactionGroups { content viewerHasReacted reactors { totalCount } }
           }
           ... on PullRequestReview {
             id
@@ -377,6 +558,11 @@ const PRDetailGraphQLQuery = `query($owner: String!, $name: String!, $number: In
             body
             state
             createdAt
+            viewerDidAuthor
+            viewerCanUpdate
+            viewerCanDelete
+            viewerCanReact
+            reactionGroups { content viewerHasReacted reactors { totalCount } }
             comments(first: 30) {
               nodes {
                 fullDatabaseId
@@ -445,9 +631,33 @@ const PRDetailGraphQLQuery = `query($owner: String!, $name: String!, $number: In
   }
 }`
 
+type gqlReactionGroup struct {
+	Content          string `json:"content"`
+	ViewerHasReacted bool   `json:"viewerHasReacted"`
+	Reactors         struct {
+		TotalCount int `json:"totalCount"`
+	} `json:"reactors"`
+}
+
+func parseReactionGroups(groups []gqlReactionGroup) []Reaction {
+	var out []Reaction
+	for _, g := range groups {
+		if g.Reactors.TotalCount == 0 {
+			continue
+		}
+		out = append(out, Reaction{
+			Content:       g.Content,
+			Count:         g.Reactors.TotalCount,
+			ViewerReacted: g.ViewerHasReacted,
+		})
+	}
+	return out
+}
+
 type gqlReviewThreadNode struct {
 	ID                string `json:"id"`
 	IsResolved        bool   `json:"isResolved"`
+	SubjectType       string `json:"subjectType"`
 	Path              string `json:"path"`
 	Line              int    `json:"line"`
 	OriginalLine      int    `json:"originalLine"`
@@ -457,11 +667,21 @@ type gqlReviewThreadNode struct {
 	StartDiffSide     string `json:"startDiffSide"`
 	Comments          struct {
 		Nodes []struct {
-			DatabaseID     gqlCommentID `json:"databaseId"`
-			FullDatabaseID gqlCommentID `json:"fullDatabaseId"`
-			Body           string       `json:"body"`
-			CreatedAt      string       `json:"createdAt"`
-			Author         *struct {
+			ID                string       `json:"id"`
+			DatabaseID        gqlCommentID `json:"databaseId"`
+			FullDatabaseID    gqlCommentID `json:"fullDatabaseId"`
+			State             string       `json:"state"`
+			PullRequestReview *struct {
+				ID string `json:"id"`
+			} `json:"pullRequestReview"`
+			ViewerDidAuthor bool               `json:"viewerDidAuthor"`
+			ViewerCanUpdate bool               `json:"viewerCanUpdate"`
+			ViewerCanDelete bool               `json:"viewerCanDelete"`
+			ViewerCanReact  bool               `json:"viewerCanReact"`
+			ReactionGroups  []gqlReactionGroup `json:"reactionGroups"`
+			Body            string             `json:"body"`
+			CreatedAt       string             `json:"createdAt"`
+			Author          *struct {
 				Login string `json:"login"`
 			} `json:"author"`
 		} `json:"nodes"`
@@ -496,18 +716,33 @@ func parseReviewThreadNodes(nodes []gqlReviewThreadNode) []PRComment {
 			if id == 0 {
 				id = int64(c.DatabaseID)
 			}
+			revID := ""
+			if c.PullRequestReview != nil {
+				revID = c.PullRequestReview.ID
+			}
+			isPending := strings.EqualFold(c.State, "PENDING")
 			out = append(out, PRComment{
-				ID:        id,
-				ThreadID:  th.ID,
-				Resolved:  th.IsResolved,
-				Path:      th.Path,
-				Side:      side,
-				Line:      line,
-				StartSide: startSide,
-				StartLine: startLine,
-				Author:    author,
-				Body:      c.Body,
-				CreatedAt: c.CreatedAt,
+				ID:              id,
+				NodeID:          c.ID,
+				ThreadID:        th.ID,
+				PendingReviewID: revID,
+				State:           c.State,
+				Resolved:        th.IsResolved,
+				SubjectType:     th.SubjectType,
+				Path:            th.Path,
+				Side:            side,
+				Line:            line,
+				StartSide:       startSide,
+				StartLine:       startLine,
+				Author:          author,
+				Body:            c.Body,
+				CreatedAt:       c.CreatedAt,
+				Draft:           isPending,
+				Reactions:       parseReactionGroups(c.ReactionGroups),
+				ViewerDidAuthor: c.ViewerDidAuthor,
+				ViewerCanUpdate: c.ViewerCanUpdate,
+				ViewerCanDelete: c.ViewerCanDelete,
+				ViewerCanReact:  c.ViewerCanReact,
 			})
 		}
 	}
@@ -525,6 +760,75 @@ func normalizeCheckRollupState(s string) string {
 	default:
 		return ""
 	}
+}
+
+// PRPulseGraphQLQuery fetches only volatile PR metadata (~200 bytes) to detect changes or resolve NodeID.
+const PRPulseGraphQLQuery = `query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      id
+      number
+      state
+      isDraft
+      reviewDecision
+      mergeable
+      mergeStateStatus
+      updatedAt
+      headRefOid
+    }
+  }
+}`
+
+// PRPulse holds volatile PR state fields returned by PRPulseGraphQLQuery.
+type PRPulse struct {
+	NodeID           string
+	Number           int
+	State            string
+	Draft            bool
+	ReviewDecision   string
+	Mergeable        string
+	MergeStateStatus string
+	UpdatedAt        string
+	HeadSHA          string
+}
+
+// ParsePRPulseGraphQL decodes the lightweight PRPulse GraphQL response.
+func ParsePRPulseGraphQL(raw []byte) (PRPulse, error) {
+	var payload struct {
+		Data struct {
+			Repository *struct {
+				PullRequest *struct {
+					ID               string `json:"id"`
+					Number           int    `json:"number"`
+					State            string `json:"state"`
+					IsDraft          bool   `json:"isDraft"`
+					ReviewDecision   string `json:"reviewDecision"`
+					Mergeable        string `json:"mergeable"`
+					MergeStateStatus string `json:"mergeStateStatus"`
+					UpdatedAt        string `json:"updatedAt"`
+					HeadRefOid       string `json:"headRefOid"`
+				} `json:"pullRequest"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return PRPulse{}, fmt.Errorf("GitHub GraphQL PR pulse response isn't JSON: %w", err)
+	}
+	if payload.Data.Repository == nil || payload.Data.Repository.PullRequest == nil {
+		return PRPulse{}, fmt.Errorf("pull request not found in GraphQL pulse response")
+	}
+	pr := payload.Data.Repository.PullRequest
+	return PRPulse{
+		NodeID:           pr.ID,
+		Number:           pr.Number,
+		State:            strings.ToLower(pr.State),
+		Draft:            pr.IsDraft,
+		ReviewDecision:   pr.ReviewDecision,
+		Mergeable:        pr.Mergeable,
+		MergeStateStatus: pr.MergeStateStatus,
+		UpdatedAt:        pr.UpdatedAt,
+		HeadSHA:          pr.HeadRefOid,
+	}, nil
 }
 
 type gqlRequestedReviewer struct {
@@ -596,18 +900,28 @@ func ParsePRDetailGraphQL(raw []byte) (PRDetail, error) {
 		Data struct {
 			Repository *struct {
 				PullRequest *struct {
-					ID                string `json:"id"`
-					Number            int    `json:"number"`
-					UpdatedAt         string `json:"updatedAt"`
-					HeadRefOid        string `json:"headRefOid"`
-					AuthorAssociation string `json:"authorAssociation"`
-					Assignees         struct {
+					ID                string             `json:"id"`
+					Number            int                `json:"number"`
+					UpdatedAt         string             `json:"updatedAt"`
+					HeadRefOid        string             `json:"headRefOid"`
+					AuthorAssociation string             `json:"authorAssociation"`
+					ViewerCanReact    bool               `json:"viewerCanReact"`
+					ReactionGroups    []gqlReactionGroup `json:"reactionGroups"`
+					PendingReviews    struct {
+						Nodes []struct {
+							ID    string `json:"id"`
+							State string `json:"state"`
+							Body  string `json:"body"`
+						} `json:"nodes"`
+					} `json:"pendingReviews"`
+					Assignees struct {
 						Nodes []struct {
 							Login string `json:"login"`
 						} `json:"nodes"`
 					} `json:"assignees"`
 					Labels struct {
 						Nodes []struct {
+							ID          string `json:"id"`
 							Name        string `json:"name"`
 							Color       string `json:"color"`
 							Description string `json:"description"`
@@ -653,12 +967,17 @@ func ParsePRDetailGraphQL(raw []byte) (PRDetail, error) {
 					} `json:"reviewThreads"`
 					TimelineItems struct {
 						Nodes []struct {
-							TypeName          string `json:"__typename"`
-							ID                string `json:"id"`
-							Body              string `json:"body"`
-							State             string `json:"state"`
-							CreatedAt         string `json:"createdAt"`
-							AuthorAssociation string `json:"authorAssociation"`
+							TypeName          string             `json:"__typename"`
+							ID                string             `json:"id"`
+							Body              string             `json:"body"`
+							State             string             `json:"state"`
+							CreatedAt         string             `json:"createdAt"`
+							AuthorAssociation string             `json:"authorAssociation"`
+							ViewerDidAuthor   bool               `json:"viewerDidAuthor"`
+							ViewerCanUpdate   bool               `json:"viewerCanUpdate"`
+							ViewerCanDelete   bool               `json:"viewerCanDelete"`
+							ViewerCanReact    bool               `json:"viewerCanReact"`
+							ReactionGroups    []gqlReactionGroup `json:"reactionGroups"`
 							Author            *struct {
 								Login string `json:"login"`
 							} `json:"author"`
@@ -709,6 +1028,14 @@ func ParsePRDetailGraphQL(raw []byte) (PRDetail, error) {
 		AuthorAssociation: pr.AuthorAssociation,
 		ViewedFiles:       make(map[string]string, len(pr.Files.Nodes)),
 		Threads:           parseReviewThreadNodes(pr.ReviewThreads.Nodes),
+		BodyReactions:     parseReactionGroups(pr.ReactionGroups),
+		ViewerCanReact:    pr.ViewerCanReact,
+	}
+	for _, prev := range pr.PendingReviews.Nodes {
+		if prev.ID != "" {
+			detail.PendingReview = &PendingReview{ID: prev.ID, Body: prev.Body}
+			break
+		}
 	}
 	for _, a := range pr.Assignees.Nodes {
 		if a.Login != "" {
@@ -717,6 +1044,7 @@ func ParsePRDetailGraphQL(raw []byte) (PRDetail, error) {
 	}
 	for _, l := range pr.Labels.Nodes {
 		detail.Labels = append(detail.Labels, PRLabel{
+			ID:          l.ID,
 			Name:        l.Name,
 			Color:       l.Color,
 			Description: l.Description,
@@ -785,12 +1113,17 @@ func ParsePRDetailGraphQL(raw []byte) (PRDetail, error) {
 		switch tn.TypeName {
 		case "IssueComment":
 			detail.Timeline = append(detail.Timeline, PRTimelineItem{
-				Kind:      TimelineComment,
-				ID:        tn.ID,
-				Actor:     actor,
-				ActorRole: tn.AuthorAssociation,
-				Body:      tn.Body,
-				CreatedAt: tn.CreatedAt,
+				Kind:            TimelineComment,
+				ID:              tn.ID,
+				Actor:           actor,
+				ActorRole:       tn.AuthorAssociation,
+				Body:            tn.Body,
+				CreatedAt:       tn.CreatedAt,
+				Reactions:       parseReactionGroups(tn.ReactionGroups),
+				ViewerDidAuthor: tn.ViewerDidAuthor,
+				ViewerCanUpdate: tn.ViewerCanUpdate,
+				ViewerCanDelete: tn.ViewerCanDelete,
+				ViewerCanReact:  tn.ViewerCanReact,
 			})
 		case "PullRequestReview":
 			if tn.State == "PENDING" {
@@ -829,14 +1162,19 @@ func ParsePRDetailGraphQL(raw []byte) (PRDetail, error) {
 				continue
 			}
 			detail.Timeline = append(detail.Timeline, PRTimelineItem{
-				Kind:      TimelineReview,
-				ID:        tn.ID,
-				Actor:     actor,
-				ActorRole: tn.AuthorAssociation,
-				Body:      tn.Body,
-				State:     tn.State,
-				CreatedAt: tn.CreatedAt,
-				Comments:  rComments,
+				Kind:            TimelineReview,
+				ID:              tn.ID,
+				Actor:           actor,
+				ActorRole:       tn.AuthorAssociation,
+				Body:            tn.Body,
+				State:           tn.State,
+				CreatedAt:       tn.CreatedAt,
+				Comments:        rComments,
+				Reactions:       parseReactionGroups(tn.ReactionGroups),
+				ViewerDidAuthor: tn.ViewerDidAuthor,
+				ViewerCanUpdate: tn.ViewerCanUpdate,
+				ViewerCanDelete: tn.ViewerCanDelete,
+				ViewerCanReact:  tn.ViewerCanReact,
 			})
 		case "PullRequestCommit":
 			if tn.Commit == nil {
@@ -929,4 +1267,98 @@ func ParsePRReviewThreads(raw []byte) ([]PRComment, error) {
 		return nil, nil
 	}
 	return parseReviewThreadNodes(payload.Data.Repository.PullRequest.ReviewThreads.Nodes), nil
+}
+
+// ParseRepoMetadataGraphQL decodes repository labels and assignable users.
+func ParseRepoMetadataGraphQL(raw []byte) (RepoMetadata, error) {
+	var payload struct {
+		Data struct {
+			Repository *struct {
+				Labels struct {
+					Nodes []struct {
+						ID          string `json:"id"`
+						Name        string `json:"name"`
+						Color       string `json:"color"`
+						Description string `json:"description"`
+					} `json:"nodes"`
+				} `json:"labels"`
+				AssignableUsers struct {
+					Nodes []struct {
+						ID    string `json:"id"`
+						Login string `json:"login"`
+						Name  string `json:"name"`
+					} `json:"nodes"`
+				} `json:"assignableUsers"`
+			} `json:"repository"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return RepoMetadata{}, fmt.Errorf("GitHub GraphQL repo metadata isn't JSON: %w", err)
+	}
+	if payload.Data.Repository == nil {
+		return RepoMetadata{}, fmt.Errorf("repository not found in GraphQL metadata response")
+	}
+	var out RepoMetadata
+	for _, l := range payload.Data.Repository.Labels.Nodes {
+		out.Labels = append(out.Labels, PRLabel{
+			ID:          l.ID,
+			Name:        l.Name,
+			Color:       l.Color,
+			Description: l.Description,
+		})
+	}
+	for _, u := range payload.Data.Repository.AssignableUsers.Nodes {
+		if u.Login != "" {
+			out.AssignableUsers = append(out.AssignableUsers, RepoActor{
+				ID:    u.ID,
+				Login: u.Login,
+				Name:  u.Name,
+			})
+		}
+	}
+	return out, nil
+}
+
+// ParseReactionMutation decodes reactionGroups from addReaction or removeReaction GraphQL responses.
+func ParseReactionMutation(raw []byte) ([]Reaction, error) {
+	var payload struct {
+		Data struct {
+			AddReaction *struct {
+				ReactionGroups []gqlReactionGroup `json:"reactionGroups"`
+			} `json:"addReaction"`
+			RemoveReaction *struct {
+				ReactionGroups []gqlReactionGroup `json:"reactionGroups"`
+			} `json:"removeReaction"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, err
+	}
+	if payload.Data.AddReaction != nil {
+		return parseReactionGroups(payload.Data.AddReaction.ReactionGroups), nil
+	}
+	if payload.Data.RemoveReaction != nil {
+		return parseReactionGroups(payload.Data.RemoveReaction.ReactionGroups), nil
+	}
+	return nil, nil
+}
+
+// ParsePendingReviewID extracts the review ID from addPullRequestReview responses.
+func ParsePendingReviewID(raw []byte) (string, error) {
+	var payload struct {
+		Data struct {
+			AddPullRequestReview *struct {
+				PullRequestReview struct {
+					ID string `json:"id"`
+				} `json:"pullRequestReview"`
+			} `json:"addPullRequestReview"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return "", err
+	}
+	if payload.Data.AddPullRequestReview != nil {
+		return payload.Data.AddPullRequestReview.PullRequestReview.ID, nil
+	}
+	return "", nil
 }

@@ -138,6 +138,11 @@ func (c *HTTPClient) Put(ctx context.Context, path string, payload any) (Respons
 	return c.doJSON(ctx, http.MethodPut, path, "", payload)
 }
 
+// Delete performs an HTTP DELETE request with an optional JSON payload against a GitHub REST API path.
+func (c *HTTPClient) Delete(ctx context.Context, path string, payload any) (Response, error) {
+	return c.doJSON(ctx, http.MethodDelete, path, "", payload)
+}
+
 // GraphQL executes a GitHub GraphQL query with optional variables.
 func (c *HTTPClient) GraphQL(ctx context.Context, query string, variables map[string]any) (Response, error) {
 	reqBody := map[string]any{

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
 
@@ -661,33 +661,87 @@ func commentAPIPayload(c github.PRComment) map[string]any {
 	return item
 }
 
-// SubmitReview posts an APPROVE, REQUEST_CHANGES, or COMMENT review (with optional inline comments) on prNum.
+// SubmitReview submits the viewer's native GitHub pending review if present, or creates/submits a review directly.
 func (c *Controller) SubmitReview(prNum int, event, body string, inline []github.PRComment) tea.Cmd {
 	if c.Repo == "" || prNum <= 0 || c.PRMutating {
 		return nil
 	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	var pendingID string
+	var cachedNodeID string
+	if d, ok := c.PRDetail(prNum); ok {
+		cachedNodeID = d.NodeID
+		if d.PendingReview != nil && d.PendingReview.ID != "" {
+			pendingID = d.PendingReview.ID
+		}
+	}
+	pendingCount := c.PendingReviewCount(prNum)
+
 	c.PRMutating = true
 	repo := c.Repo
-	path := fmt.Sprintf("repos/%s/pulls/%d/reviews", repo, prNum)
-	payload := map[string]any{"event": event}
-	if strings.TrimSpace(body) != "" {
-		payload["body"] = strings.TrimSpace(body)
-	}
-	if len(inline) > 0 {
-		items := make([]map[string]any, 0, len(inline))
-		for _, ic := range inline {
-			items = append(items, commentAPIPayload(ic))
-		}
-		payload["comments"] = items
-	}
 	toast := fmt.Sprintf("submitted %s on PR #%d", strings.ToLower(strings.ReplaceAll(event, "_", " ")), prNum)
 	if len(inline) > 0 {
 		toast += fmt.Sprintf(" (%d inline)", len(inline))
+	} else if pendingCount > 0 {
+		toast += fmt.Sprintf(" (%d pending)", pendingCount)
 	}
 	c.inFlight++
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+
+		// Native pending review submission via GraphQL when no ad-hoc REST inline slice is passed.
+		if pendingID != "" && len(inline) == 0 {
+			vars := map[string]any{"reviewId": pendingID, "event": event}
+			if strings.TrimSpace(body) != "" {
+				vars["body"] = strings.TrimSpace(body)
+			}
+			_, err := c.client.GraphQL(ctx, github.SubmitPullRequestReviewMutation, vars)
+			return prMutationMsg{
+				repo:            repo,
+				prNum:           prNum,
+				toast:           toast,
+				clearDrafts:     true,
+				refreshComments: true,
+				refreshDetail:   true,
+				err:             err,
+			}
+		}
+
+		// Single-call atomic GraphQL review when there are no inline comments.
+		if len(inline) == 0 {
+			prID, idErr := c.resolvePRNodeID(ctx, owner, name, prNum, cachedNodeID)
+			if idErr == nil {
+				vars := map[string]any{"prId": prID, "event": event}
+				if strings.TrimSpace(body) != "" {
+					vars["body"] = strings.TrimSpace(body)
+				}
+				_, err := c.client.GraphQL(ctx, github.AddPullRequestReviewMutation, vars)
+				return prMutationMsg{
+					repo:          repo,
+					prNum:         prNum,
+					toast:         toast,
+					refreshDetail: true,
+					err:           err,
+				}
+			}
+		}
+
+		path := fmt.Sprintf("repos/%s/pulls/%d/reviews", repo, prNum)
+		payload := map[string]any{"event": event}
+		if strings.TrimSpace(body) != "" {
+			payload["body"] = strings.TrimSpace(body)
+		}
+		if len(inline) > 0 {
+			items := make([]map[string]any, 0, len(inline))
+			for _, ic := range inline {
+				items = append(items, commentAPIPayload(ic))
+			}
+			payload["comments"] = items
+		}
 		_, err := c.client.Post(ctx, path, payload)
 		return prMutationMsg{
 			repo:            repo,
@@ -695,6 +749,424 @@ func (c *Controller) SubmitReview(prNum int, event, body string, inline []github
 			toast:           toast,
 			clearDrafts:     true,
 			refreshComments: len(inline) > 0,
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// PendingReviewCount returns how many pending review comments exist on prNum.
+func (c *Controller) PendingReviewCount(prNum int) int {
+	n := 0
+	for _, cm := range c.PRComments(prNum) {
+		if cm.Draft || strings.EqualFold(cm.State, "PENDING") {
+			n++
+		}
+	}
+	return n
+}
+
+func (c *Controller) ensurePendingReviewID(ctx context.Context, owner, name string, prNum int, cachedPRNodeID, cachedReviewID string) (string, error) {
+	if cachedReviewID != "" {
+		return cachedReviewID, nil
+	}
+	prID, err := c.resolvePRNodeID(ctx, owner, name, prNum, cachedPRNodeID)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.client.GraphQL(ctx, github.AddPullRequestReviewMutation, map[string]any{
+		"prId": prID,
+	})
+	if err != nil {
+		return "", err
+	}
+	revID, err := github.ParsePendingReviewID(resp.Body)
+	if err != nil {
+		return "", err
+	}
+	if revID == "" {
+		return "", fmt.Errorf("GitHub returned no pending review id")
+	}
+	return revID, nil
+}
+
+// AddPendingInlineComment adds an inline comment thread to the viewer's GitHub native Pending Review (creating one if needed).
+func (c *Controller) AddPendingInlineComment(prNum int, comment github.PRComment) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating || strings.TrimSpace(comment.Body) == "" {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	var cachedNodeID, cachedRevID string
+	if d, ok := c.PRDetail(prNum); ok {
+		cachedNodeID = d.NodeID
+		if d.PendingReview != nil {
+			cachedRevID = d.PendingReview.ID
+		}
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	toast := fmt.Sprintf("added pending review comment on %s:%d", comment.Path, comment.Line)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		revID, err := c.ensurePendingReviewID(ctx, owner, name, prNum, cachedNodeID, cachedRevID)
+		if err != nil {
+			return prMutationMsg{repo: repo, prNum: prNum, err: err}
+		}
+		side := comment.Side
+		if side == "" {
+			side = "RIGHT"
+		}
+		vars := map[string]any{
+			"reviewId":    revID,
+			"path":        comment.Path,
+			"body":        strings.TrimSpace(comment.Body),
+			"subjectType": "LINE",
+			"line":        comment.Line,
+			"side":        side,
+		}
+		if comment.StartLine > 0 && comment.StartLine != comment.Line {
+			startSide := comment.StartSide
+			if startSide == "" {
+				startSide = side
+			}
+			vars["startLine"] = comment.StartLine
+			vars["startSide"] = startSide
+		}
+		_, err = c.client.GraphQL(ctx, github.AddPullRequestReviewThreadMutation, vars)
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           toast,
+			refreshComments: true,
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// AddPendingThreadReply adds a reply to an existing review thread inside the viewer's GitHub native Pending Review.
+func (c *Controller) AddPendingThreadReply(prNum int, threadID, body string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || threadID == "" || c.PRMutating || strings.TrimSpace(body) == "" {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	var cachedNodeID, cachedRevID string
+	if d, ok := c.PRDetail(prNum); ok {
+		cachedNodeID = d.NodeID
+		if d.PendingReview != nil {
+			cachedRevID = d.PendingReview.ID
+		}
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	toast := "added reply to pending review"
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		revID, err := c.ensurePendingReviewID(ctx, owner, name, prNum, cachedNodeID, cachedRevID)
+		if err != nil {
+			return prMutationMsg{repo: repo, prNum: prNum, err: err}
+		}
+		_, err = c.client.GraphQL(ctx, github.AddPullRequestReviewThreadReplyMutation, map[string]any{
+			"threadId": threadID,
+			"reviewId": revID,
+			"body":     strings.TrimSpace(body),
+		})
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           toast,
+			refreshComments: true,
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// DiscardPendingReview deletes the viewer's unsubmitted GitHub pending review and all its pending comments.
+func (c *Controller) DiscardPendingReview(prNum int) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	d, ok := c.PRDetail(prNum)
+	if !ok || d.PendingReview == nil || d.PendingReview.ID == "" {
+		return nil
+	}
+	revID := d.PendingReview.ID
+	c.PRMutating = true
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.GraphQL(ctx, github.DeletePullRequestReviewMutation, map[string]any{
+			"reviewId": revID,
+		})
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           fmt.Sprintf("discarded pending review on PR #%d", prNum),
+			refreshComments: true,
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// FetchRepoMetadata loads repository labels and assignable users for metadata pickers.
+func (c *Controller) FetchRepoMetadata() tea.Cmd {
+	if c.Repo == "" || c.RepoMetaLoading || c.repoMetaOf == c.Repo {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	c.RepoMetaLoading = true
+	c.RepoMetaError = ""
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		resp, err := c.client.GraphQL(ctx, github.RepoMetadataGraphQLQuery, map[string]any{
+			"owner": owner,
+			"name":  name,
+		})
+		if err != nil {
+			return repoMetadataMsg{repo: repo, err: err}
+		}
+		meta, err := github.ParseRepoMetadataGraphQL(resp.Body)
+		return repoMetadataMsg{repo: repo, meta: meta, err: err}
+	}
+}
+
+// SetPRLabels replaces a pull request's labels atomically via GraphQL updatePullRequest.
+func (c *Controller) SetPRLabels(prNum int, labelIDs []string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	if labelIDs == nil {
+		labelIDs = []string{}
+	}
+	var cachedNodeID string
+	if d, ok := c.PRDetail(prNum); ok {
+		cachedNodeID = d.NodeID
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		prID, err := c.resolvePRNodeID(ctx, owner, name, prNum, cachedNodeID)
+		if err != nil {
+			return prMutationMsg{repo: repo, prNum: prNum, err: err}
+		}
+		_, err = c.client.GraphQL(ctx, github.SetPRLabelsMutation, map[string]any{
+			"pullRequestId": prID,
+			"labelIds":      labelIDs,
+		})
+		return prMutationMsg{
+			repo:          repo,
+			prNum:         prNum,
+			toast:         fmt.Sprintf("updated labels on PR #%d", prNum),
+			refreshDetail: true,
+			err:           err,
+		}
+	}
+}
+
+// SetPRAssignees replaces a pull request's assignees atomically via GraphQL updatePullRequest.
+func (c *Controller) SetPRAssignees(prNum int, assigneeIDs []string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	owner, name, hasSlash := strings.Cut(c.Repo, "/")
+	if !hasSlash {
+		return nil
+	}
+	if assigneeIDs == nil {
+		assigneeIDs = []string{}
+	}
+	var cachedNodeID string
+	if d, ok := c.PRDetail(prNum); ok {
+		cachedNodeID = d.NodeID
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		prID, err := c.resolvePRNodeID(ctx, owner, name, prNum, cachedNodeID)
+		if err != nil {
+			return prMutationMsg{repo: repo, prNum: prNum, err: err}
+		}
+		_, err = c.client.GraphQL(ctx, github.SetPRAssigneesMutation, map[string]any{
+			"pullRequestId": prID,
+			"assigneeIds":   assigneeIDs,
+		})
+		return prMutationMsg{
+			repo:          repo,
+			prNum:         prNum,
+			toast:         fmt.Sprintf("updated assignees on PR #%d", prNum),
+			refreshDetail: true,
+			err:           err,
+		}
+	}
+}
+
+// SetPRReviewers adds and removes requested reviewers on prNum via GitHub REST requested_reviewers.
+func (c *Controller) SetPRReviewers(prNum int, currentLogins, targetLogins []string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || c.PRMutating {
+		return nil
+	}
+	curSet := make(map[string]string, len(currentLogins))
+	for _, l := range currentLogins {
+		curSet[strings.ToLower(l)] = l
+	}
+	tgtSet := make(map[string]string, len(targetLogins))
+	for _, l := range targetLogins {
+		tgtSet[strings.ToLower(l)] = l
+	}
+	var toAdd, toRemove []string
+	for k, orig := range tgtSet {
+		if _, ok := curSet[k]; !ok {
+			toAdd = append(toAdd, orig)
+		}
+	}
+	for k, orig := range curSet {
+		if _, ok := tgtSet[k]; !ok {
+			toRemove = append(toRemove, orig)
+		}
+	}
+	if len(toAdd) == 0 && len(toRemove) == 0 {
+		return nil
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	path := fmt.Sprintf("repos/%s/pulls/%d/requested_reviewers", repo, prNum)
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		var err error
+		if len(toAdd) > 0 {
+			_, err = c.client.Post(ctx, path, map[string]any{"reviewers": toAdd})
+		}
+		if err == nil && len(toRemove) > 0 {
+			_, err = c.client.Delete(ctx, path, map[string]any{"reviewers": toRemove})
+		}
+		return prMutationMsg{
+			repo:          repo,
+			prNum:         prNum,
+			toast:         fmt.Sprintf("updated reviewers on PR #%d", prNum),
+			refreshDetail: true,
+			err:           err,
+		}
+	}
+}
+
+// UpdateComment edits an existing issue comment ("issue"), review comment ("thread"), or review summary ("review").
+func (c *Controller) UpdateComment(prNum int, kind, id, body string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || id == "" || c.PRMutating || strings.TrimSpace(body) == "" {
+		return nil
+	}
+	query := github.UpdateIssueCommentMutation
+	switch kind {
+	case "thread":
+		query = github.UpdateReviewCommentMutation
+	case "review":
+		query = github.UpdateReviewMutation
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.GraphQL(ctx, query, map[string]any{
+			"id":   id,
+			"body": strings.TrimSpace(body),
+		})
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           "updated comment",
+			refreshComments: kind == "thread",
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// DeleteComment deletes an issue comment ("issue") or review thread comment ("thread").
+func (c *Controller) DeleteComment(prNum int, kind, id string) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || id == "" || c.PRMutating {
+		return nil
+	}
+	query := github.DeleteIssueCommentMutation
+	if kind == "thread" {
+		query = github.DeleteReviewCommentMutation
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		_, err := c.client.GraphQL(ctx, query, map[string]any{"id": id})
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           "deleted comment",
+			refreshComments: kind == "thread",
+			refreshDetail:   true,
+			err:             err,
+		}
+	}
+}
+
+// ToggleReaction adds or removes a GitHub emoji reaction on subjectID.
+func (c *Controller) ToggleReaction(prNum int, subjectID, content string, add bool) tea.Cmd {
+	if c.Repo == "" || prNum <= 0 || subjectID == "" || content == "" || c.PRMutating {
+		return nil
+	}
+	query := github.RemoveReactionMutation
+	toast := "removed reaction " + github.ReactionEmoji(content)
+	if add {
+		query = github.AddReactionMutation
+		toast = "added reaction " + github.ReactionEmoji(content)
+	}
+	c.PRMutating = true
+	repo := c.Repo
+	c.inFlight++
+	return func() tea.Msg {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		_, err := c.client.GraphQL(ctx, query, map[string]any{
+			"subjectId": subjectID,
+			"content":   content,
+		})
+		return prMutationMsg{
+			repo:            repo,
+			prNum:           prNum,
+			toast:           toast,
+			refreshComments: true,
 			refreshDetail:   true,
 			err:             err,
 		}
@@ -759,7 +1231,7 @@ func (c *Controller) resolvePRNodeID(ctx context.Context, owner, name string, pr
 	if cached != "" {
 		return cached, nil
 	}
-	detResp, err := c.client.GraphQL(ctx, github.PRDetailGraphQLQuery, map[string]any{
+	pulseResp, err := c.client.GraphQL(ctx, github.PRPulseGraphQLQuery, map[string]any{
 		"owner":  owner,
 		"name":   name,
 		"number": prNum,
@@ -767,7 +1239,7 @@ func (c *Controller) resolvePRNodeID(ctx context.Context, owner, name string, pr
 	if err != nil {
 		return "", err
 	}
-	parsed, err := github.ParsePRDetailGraphQL(detResp.Body)
+	parsed, err := github.ParsePRPulseGraphQL(pulseResp.Body)
 	if err != nil {
 		return "", err
 	}

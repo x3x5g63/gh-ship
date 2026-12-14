@@ -5,8 +5,9 @@ import (
 	"path"
 	"strings"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/x3x5g63/gh-ship/internal/github"
+	"github.com/x3x5g63/gh-ship/internal/tui/syntax"
 )
 
 func fileStatusGlyph(status string) (string, lipgloss.Style) {
@@ -289,7 +290,7 @@ func (m *Model) currentDiffThread(p github.PRPipeline, files []github.PRFile) (g
 	var resolvedMatch github.PRComment
 	hasResolved := false
 	for _, cm := range m.ctrl.PRComments(p.PR.Number) {
-		if cm.Path != f.Filename || cm.ThreadID == "" {
+		if cm.Path != f.Filename || cm.ThreadID == "" || cm.SubjectType == "FILE" {
 			continue
 		}
 		cmSide := cm.Side
@@ -368,10 +369,11 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 		}{RenderToggle("s", "viewed", viewed, true), HitToggleFileViewed})
 	}
 
-	if p.PR.State == "open" && !p.PR.Merged && (m.tall || len(m.draftComments[p.PR.Number]) > 0) {
+	pendingCount := c.PendingReviewCount(p.PR.Number) + len(m.draftComments[p.PR.Number])
+	if p.PR.State == "open" && !p.PR.Merged && (m.tall || pendingCount > 0) {
 		reviewLbl := "review"
-		if drafts := m.draftComments[p.PR.Number]; len(drafts) > 0 {
-			reviewLbl = fmt.Sprintf("review(%d)", len(drafts))
+		if pendingCount > 0 {
+			reviewLbl = fmt.Sprintf("review(%d)", pendingCount)
 		}
 		if m.tall {
 			if p.PR.Mergeable == "CONFLICTING" {
@@ -398,11 +400,19 @@ func (m *Model) renderDiffBodyPanel(rect Rect, p github.PRPipeline, files []gith
 		}
 	}
 
+	splitLbl := "split"
+	if m.diffSplit {
+		splitLbl = "unified"
+	}
 	tallLbl := "full diff"
 	if m.tall {
 		tallLbl = "show pr"
 	}
 	actionItems = append(actionItems,
+		struct {
+			text   string
+			action HitAction
+		}{RenderKeycap("|", splitLbl, false), HitToggleDiffSplit},
 		struct {
 			text   string
 			action HitAction
@@ -530,13 +540,33 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 		line int
 	}
 	commentsByLine := make(map[commentKey][]github.PRComment)
+	var fileComments []github.PRComment
 	for _, cm := range m.ctrl.PRComments(p.PR.Number) {
 		if cm.Path == f.Filename {
+			if cm.SubjectType == "FILE" {
+				fileComments = append(fileComments, cm)
+				continue
+			}
 			side := cm.Side
 			if side == "" {
 				side = "RIGHT"
 			}
 			commentsByLine[commentKey{side: side, line: cm.Line}] = append(commentsByLine[commentKey{side: side, line: cm.Line}], cm)
+		}
+	}
+	if len(fileComments) > 0 {
+		for _, cm := range fileComments {
+			cBody := strings.ReplaceAll(strings.TrimSpace(cm.Body), "\n", " ")
+			cStyle := StyleInfo
+			prefix := fmt.Sprintf("💬 @%s [file]: ", cm.Author)
+			if cm.Resolved {
+				cStyle = StyleDim
+				prefix = fmt.Sprintf("✓ [resolved] @%s [file]: ", cm.Author)
+			}
+			rows = append(rows, diffVisualRow{
+				patchIdx: -1,
+				rendered: " " + cStyle.Render(TruncateText(prefix+cBody, max(12, width-4))),
+			})
 		}
 	}
 	for _, cm := range m.draftComments[p.PR.Number] {
@@ -559,13 +589,33 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 	textW := max(10, width-gutterW-1)
 	cursorVisualStart := -1
 
+	var codeLines [][]syntax.Token
+	if m.diffHighlighter != nil {
+		var codeBuf strings.Builder
+		for _, pl := range patchLines {
+			if pl.Kind == "add" || pl.Kind == "del" || pl.Kind == "ctx" {
+				txt := pl.Text
+				if len(txt) > 0 && (txt[0] == '+' || txt[0] == '-' || txt[0] == ' ') {
+					txt = txt[1:]
+				}
+				codeBuf.WriteString(txt)
+			}
+			codeBuf.WriteByte('\n')
+		}
+		codeLines = m.diffHighlighter.Lines(f.Filename, codeBuf.String())
+	}
+
+	if m.diffSplit && width >= 62 {
+		return m.buildSplitPatchVisualRows(p, f, patchLines, codeLines, commentsByLine, rangeLo, rangeHi, width)
+	}
+
 	for pi, pl := range patchLines {
 		isCursor := m.focusPanel == "log" && pi == m.diffCursorIdx
 		inRange := rangeLo >= 0 && pi >= rangeLo && pi <= rangeHi
 
 		marker := " "
 		if isCursor {
-			marker = StyleAccentBd.Render("▸")
+			marker = StyleAccentBd.Render("▎")
 			cursorVisualStart = len(rows)
 		} else if inRange {
 			marker = StyleInfo.Render("┃")
@@ -604,52 +654,30 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 			if wi > 0 {
 				g = strings.Repeat(" ", gutterW)
 			}
+			renderedSeg := style.Render(seg)
+			if wi == 0 && len(wrapPlain(pl.Text, textW)) == 1 && pi < len(codeLines) && (pl.Kind == "add" || pl.Kind == "del" || pl.Kind == "ctx") && len(pl.Text) > 0 {
+				prefix := pl.Text[:1]
+				if len(codeLines[pi]) > 0 {
+					renderedSeg = style.Render(prefix) + syntax.RenderLine(codeLines[pi], style)
+				}
+			}
 			rows = append(rows, diffVisualRow{
 				patchIdx: pi,
-				rendered: g + style.Render(seg),
+				rendered: g + renderedSeg,
 			})
 		}
 
 		if side, lineNum, ok := pl.CommentTarget(); ok {
-			seenThread := make(map[string]bool)
+			var group []github.PRComment
 			for _, cm := range commentsByLine[commentKey{side: side, line: lineNum}] {
-				cBody := strings.ReplaceAll(strings.TrimSpace(cm.Body), "\n", " ")
-				if cm.ThreadID != "" && seenThread[cm.ThreadID] {
-					replyLine := TruncateText(fmt.Sprintf("  ↳ @%s: %s", cm.Author, cBody), textW)
-					cStyle := StyleInfo
-					if cm.Resolved {
-						cStyle = StyleDim
-					}
-					rows = append(rows, diffVisualRow{
-						patchIdx: pi,
-						rendered: strings.Repeat(" ", gutterW) + cStyle.Render(replyLine),
-					})
-					continue
-				}
-				if cm.ThreadID != "" {
-					seenThread[cm.ThreadID] = true
-				}
-				lineTag := fmt.Sprintf("L%d", cm.Line)
-				if cm.StartLine > 0 && cm.StartLine != cm.Line {
-					lineTag = fmt.Sprintf("L%d-%d", cm.StartLine, cm.Line)
-				}
-				var prefix string
-				cStyle := StyleInfo
-				if cm.Draft {
-					prefix = fmt.Sprintf("✎ [draft %s]: ", lineTag)
-					cStyle = StyleAccent
-				} else if cm.Resolved {
-					prefix = fmt.Sprintf("✓ [resolved] @%s (%s): ", cm.Author, lineTag)
-					cStyle = StyleDim
-				} else {
-					prefix = fmt.Sprintf("💬 @%s (%s): ", cm.Author, lineTag)
-				}
-				lineText := TruncateText(prefix+cBody, textW)
-				rows = append(rows, diffVisualRow{
-					patchIdx: pi,
-					rendered: strings.Repeat(" ", gutterW) + cStyle.Render(lineText),
-				})
+				group = append(group, cm)
 			}
+			if len(group) > 0 {
+				rows = append(rows, renderInlineThreadCards(pi, gutterW, textW, group)...)
+			}
+		}
+		if isCursor && m.inlineModalOpen && m.prTab == PRTabFiles {
+			rows = append(rows, m.renderInlineComposeRows(pi, gutterW, textW)...)
 		}
 	}
 
@@ -662,4 +690,246 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 		}
 	}
 	return rows
+}
+
+type splitCommentKey struct {
+	side string
+	line int
+}
+
+func (m *Model) buildSplitPatchVisualRows(
+	p github.PRPipeline,
+	f github.PRFile,
+	patchLines []github.PatchLine,
+	codeLines [][]syntax.Token,
+	commentsByLine any,
+	rangeLo, rangeHi, width int,
+) []diffVisualRow {
+	type pair struct{ left, right int }
+	var pairs []pair
+	var dels, adds []int
+	flush := func() {
+		n := max(len(dels), len(adds))
+		for i := 0; i < n; i++ {
+			pr := pair{left: -1, right: -1}
+			if i < len(dels) {
+				pr.left = dels[i]
+			}
+			if i < len(adds) {
+				pr.right = adds[i]
+			}
+			pairs = append(pairs, pr)
+		}
+		dels, adds = nil, nil
+	}
+	for i, pl := range patchLines {
+		switch pl.Kind {
+		case "del":
+			if len(adds) > 0 {
+				flush()
+			}
+			dels = append(dels, i)
+		case "add":
+			adds = append(adds, i)
+		default:
+			flush()
+			pairs = append(pairs, pair{left: i, right: i})
+		}
+	}
+	flush()
+
+	colW := max(20, (width-1)/2)
+	const halfGutter = 7 // "▎ 1234 "
+	codeW := max(8, colW-halfGutter)
+	var rows []diffVisualRow
+	cursorVisualStart := -1
+
+	renderSide := func(pi int, expectRight bool) string {
+		if pi < 0 || pi >= len(patchLines) {
+			return strings.Repeat(" ", colW)
+		}
+		pl := patchLines[pi]
+		isCursor := m.focusPanel == "log" && pi == m.diffCursorIdx
+		marker := " "
+		if isCursor {
+			marker = StyleAccentBd.Render("▎")
+		} else if rangeLo >= 0 && pi >= rangeLo && pi <= rangeHi {
+			marker = StyleInfo.Render("┃")
+		}
+		ln := pl.OldLine
+		if expectRight {
+			ln = pl.NewLine
+		}
+		numStr := "    "
+		if ln > 0 {
+			numStr = fmt.Sprintf("%4d", ln)
+		}
+		g := marker + StyleDim.Render(numStr+" ")
+		if isCursor {
+			g = marker + StyleAccent.Render(numStr+" ")
+		}
+		style := StyleText
+		switch pl.Kind {
+		case "add":
+			style = StyleOK
+		case "del":
+			style = StyleBad
+		}
+		if isCursor {
+			style = style.Bold(true)
+		}
+		txt := TruncateText(pl.Text, codeW)
+		rendered := style.Render(txt)
+		if pi < len(codeLines) && len(codeLines[pi]) > 0 && len(pl.Text) > 0 && lipgloss.Width(pl.Text) <= codeW {
+			rendered = style.Render(pl.Text[:1]) + syntax.RenderLine(codeLines[pi], style)
+		}
+		return PadRight(g+rendered, colW)
+	}
+
+	cmMap, _ := commentsByLine.(map[splitCommentKey][]github.PRComment)
+	_ = cmMap
+
+	for _, pr := range pairs {
+		leadIdx := pr.right
+		if leadIdx < 0 {
+			leadIdx = pr.left
+		}
+		if m.focusPanel == "log" && (pr.left == m.diffCursorIdx || pr.right == m.diffCursorIdx) {
+			cursorVisualStart = len(rows)
+		}
+		if pr.left == pr.right && pr.left >= 0 {
+			pl := patchLines[pr.left]
+			if pl.Kind == "hunk" || pl.Kind == "meta" {
+				style := StyleInfo
+				if pl.Kind == "meta" {
+					style = StyleDim
+				}
+				rows = append(rows, diffVisualRow{
+					patchIdx: pr.left,
+					rendered: " " + style.Render(TruncateText(pl.Text, max(10, width-2))),
+				})
+				continue
+			}
+		}
+		lineStr := renderSide(pr.left, false) + StyleDim.Render("│") + renderSide(pr.right, true)
+		rows = append(rows, diffVisualRow{patchIdx: leadIdx, rendered: lineStr})
+
+		if m.inlineModalOpen && m.prTab == PRTabFiles && (pr.left == m.diffCursorIdx || pr.right == m.diffCursorIdx) {
+			rows = append(rows, m.renderInlineComposeRows(leadIdx, 2, max(24, width-6))...)
+		}
+	}
+
+	if m.ensureCursorVisible && cursorVisualStart >= 0 {
+		m.ensureCursorVisible = false
+		if cursorVisualStart < m.diffScroll {
+			m.diffScroll = cursorVisualStart
+		} else if cursorVisualStart >= m.diffScroll+m.lastDiffViewH && m.lastDiffViewH > 0 {
+			m.diffScroll = cursorVisualStart - m.lastDiffViewH + 1
+		}
+	}
+	return rows
+}
+
+func renderInlineThreadCards(patchIdx, gutterW, textW int, comments []github.PRComment) []diffVisualRow {
+	var rows []diffVisualRow
+	indent := strings.Repeat(" ", gutterW)
+	cardW := clampInt(textW, 24, 84)
+	seenThread := make(map[string]bool)
+
+	for _, cm := range comments {
+		cBody := strings.ReplaceAll(strings.TrimSpace(cm.Body), "\n", " ")
+		isReply := cm.ThreadID != "" && seenThread[cm.ThreadID]
+		if cm.ThreadID != "" {
+			seenThread[cm.ThreadID] = true
+		}
+		borderStyle := StyleInfo
+		if cm.Draft {
+			borderStyle = StyleAccent
+		} else if cm.Resolved {
+			borderStyle = StyleDim
+		}
+
+		if isReply {
+			innerW := max(12, cardW-6)
+			hdr := TruncateText(fmt.Sprintf("↳ @%s: %s", cm.Author, cBody), innerW)
+			rows = append(rows,
+				diffVisualRow{patchIdx: patchIdx, rendered: indent + borderStyle.Render("│ ╭"+strings.Repeat("─", innerW+2)+"╮")},
+				diffVisualRow{patchIdx: patchIdx, rendered: indent + borderStyle.Render("╰─│ ") + StyleText.Render(PadRight(hdr, innerW)) + borderStyle.Render(" │")},
+			)
+			if rLine := formatReactionsLine(cm.Reactions); rLine != "" {
+				rows = append(rows, diffVisualRow{
+					patchIdx: patchIdx,
+					rendered: indent + borderStyle.Render("  │ ") + PadRight(rLine, innerW) + borderStyle.Render(" │"),
+				})
+			}
+			rows = append(rows, diffVisualRow{patchIdx: patchIdx, rendered: indent + borderStyle.Render("  ╰"+strings.Repeat("─", innerW+2)+"╯")})
+			continue
+		}
+
+		innerW := max(14, cardW-4)
+		lineTag := fmt.Sprintf("L%d", cm.Line)
+		if cm.StartLine > 0 && cm.StartLine != cm.Line {
+			lineTag = fmt.Sprintf("L%d-%d", cm.StartLine, cm.Line)
+		}
+		hdrText := fmt.Sprintf("💬 @%s · %s", cm.Author, lineTag)
+		if cm.Draft {
+			hdrText = fmt.Sprintf("✎ [pending %s] @%s", lineTag, cm.Author)
+		} else if cm.Resolved {
+			hdrText = fmt.Sprintf("✓ [resolved] @%s · %s", cm.Author, lineTag)
+		}
+		rows = append(rows,
+			diffVisualRow{patchIdx: patchIdx, rendered: indent + borderStyle.Render("╭"+strings.Repeat("─", innerW+2)+"╮")},
+			diffVisualRow{patchIdx: patchIdx, rendered: indent + borderStyle.Render("│ ") + borderStyle.Bold(true).Render(PadRight(TruncateText(hdrText, innerW), innerW)) + borderStyle.Render(" │")},
+		)
+		for _, seg := range wrapPlain(cBody, innerW) {
+			rows = append(rows, diffVisualRow{
+				patchIdx: patchIdx,
+				rendered: indent + borderStyle.Render("│ ") + StyleText.Render(PadRight(seg, innerW)) + borderStyle.Render(" │"),
+			})
+		}
+		if rLine := formatReactionsLine(cm.Reactions); rLine != "" {
+			rows = append(rows, diffVisualRow{
+				patchIdx: patchIdx,
+				rendered: indent + borderStyle.Render("│ ") + PadRight(rLine, innerW) + borderStyle.Render(" │"),
+			})
+		}
+		rows = append(rows, diffVisualRow{patchIdx: patchIdx, rendered: indent + borderStyle.Render("╰"+strings.Repeat("─", innerW+2)+"╯")})
+	}
+	return rows
+}
+
+func (m *Model) renderInlineComposeRows(patchIdx, gutterW, textW int) []diffVisualRow {
+	indent := strings.Repeat(" ", gutterW)
+	cardW := clampInt(textW, 28, 84)
+	innerW := max(16, cardW-4)
+
+	loc := fmt.Sprintf("comment L%d (%s)", m.inlineTarget.Line, m.inlineTarget.Side)
+	if m.inlineTarget.StartLine > 0 && m.inlineTarget.StartLine != m.inlineTarget.Line {
+		loc = fmt.Sprintf("comment L%d–L%d (%s)", m.inlineTarget.StartLine, m.inlineTarget.Line, m.inlineTarget.Side)
+	}
+	if m.inlineReplyThread != nil {
+		loc = "reply to thread · " + loc
+	}
+
+	modeLbl := "Post now"
+	switch m.inlineMode {
+	case InlineModeDraft:
+		modeLbl = "Pending review ([A])"
+	case InlineModeReply:
+		modeLbl = "Reply"
+	}
+	hdr := TruncateText(fmt.Sprintf("✎ %s · [%s]", loc, modeLbl), innerW)
+	prompt := m.inlineCommentBody + StyleAccentBd.Render("█")
+	if m.inlineCommentBody == "" {
+		prompt = StyleDim.Render("type your comment…")
+	}
+	footer := TruncateText("Enter submit · Tab mode · Ctrl+E editor · Esc cancel", innerW)
+
+	return []diffVisualRow{
+		{patchIdx: patchIdx, rendered: indent + StyleAccent.Render("╭"+strings.Repeat("─", innerW+2)+"╮")},
+		{patchIdx: patchIdx, rendered: indent + StyleAccent.Render("│ ") + StyleAccentBd.Render(PadRight(hdr, innerW)) + StyleAccent.Render(" │")},
+		{patchIdx: patchIdx, rendered: indent + StyleAccent.Render("│ ") + PadRight(TruncateText("> "+prompt, innerW), innerW) + StyleAccent.Render(" │")},
+		{patchIdx: patchIdx, rendered: indent + StyleAccent.Render("│ ") + StyleDim.Render(PadRight(footer, innerW)) + StyleAccent.Render(" │")},
+		{patchIdx: patchIdx, rendered: indent + StyleAccent.Render("╰"+strings.Repeat("─", innerW+2)+"╯")},
+	}
 }

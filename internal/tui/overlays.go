@@ -6,7 +6,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/charmbracelet/lipgloss"
+	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 	"github.com/x3x5g63/gh-ship/internal/github"
 )
@@ -48,81 +48,52 @@ type RepoMenuHit struct {
 	Name string
 }
 
-// OverlayPanel composites a modal panel centered over a dimmed background TUI view.
+// OverlayPanel composites a modal panel centered over a (optionally dimmed) background TUI view via lipgloss/v2 Compositor.
 func OverlayPanel(bg, panel string, termW, termH int, dimBg bool) (string, Rect) {
-	panelLines := strings.Split(panel, "\n")
-	panelH := len(panelLines)
-	panelW := 0
-	for _, l := range panelLines {
-		panelW = max(panelW, lipgloss.Width(l))
+	if termW <= 0 || termH <= 0 {
+		return bg, Rect{}
 	}
+	clipped := lipgloss.NewStyle().MaxWidth(termW).MaxHeight(termH).Render(panel)
+	panelW, panelH := lipgloss.Size(clipped)
 	leftX := max(0, (termW-panelW)/2)
 	topY := max(0, (termH-panelH)/2)
 
 	bgLines := strings.Split(bg, "\n")
-	out := make([]string, termH)
+	baseLines := make([]string, termH)
 	for y := range termH {
-		bgLine := ""
+		line := ""
 		if y < len(bgLines) {
-			bgLine = bgLines[y]
+			line = bgLines[y]
 		}
 		if dimBg {
-			plain := PadRight(ansi.Strip(bgLine), termW)
-			if y < topY || y >= topY+panelH {
-				out[y] = StyleDim.Render(plain)
-				continue
-			}
-			left := PadRight(ansi.Cut(plain, 0, leftX), leftX)
-			rightW := max(0, termW-leftX-panelW)
-			right := ansi.Cut(plain, leftX+panelW, termW)
-			if rw := lipgloss.Width(right); rw < rightW {
-				right = strings.Repeat(" ", rightW-rw) + right
-			}
-			out[y] = StyleDim.Render(left) + PadRight(panelLines[y-topY], panelW) + StyleDim.Render(right)
-			continue
+			baseLines[y] = StyleDim.Render(PadRight(ansi.Strip(line), termW))
+		} else {
+			baseLines[y] = PadRight(line, termW)
 		}
-
-		if y < topY || y >= topY+panelH {
-			out[y] = bgLine
-			continue
-		}
-		left := PadRight(ansi.Cut(bgLine, 0, leftX), leftX)
-		rightW := max(0, termW-leftX-panelW)
-		right := ansi.Cut(bgLine, leftX+panelW, termW)
-		if rw := lipgloss.Width(right); rw < rightW {
-			right = strings.Repeat(" ", rightW-rw) + right
-		}
-		out[y] = left + PadRight(panelLines[y-topY], panelW) + right
 	}
-	return strings.Join(out, "\n"), Rect{X: leftX, Y: topY, W: panelW, H: panelH}
+	base := strings.Join(baseLines, "\n")
+	out := lipgloss.NewCompositor(
+		lipgloss.NewLayer(base),
+		lipgloss.NewLayer(clipped).X(leftX).Y(topY).Z(1),
+	).Render()
+	return out, Rect{X: leftX, Y: topY, W: panelW, H: panelH}
 }
 
-// OverlayBottom composites a floating box (such as a toast) near the bottom center without erasing surrounding content.
+// OverlayBottom composites a floating box (such as a toast) near the bottom center via lipgloss/v2 Compositor.
 func OverlayBottom(bg, box string, termW, bottomMargin int) string {
-	boxLines := strings.Split(box, "\n")
-	boxH := len(boxLines)
-	boxW := 0
-	for _, l := range boxLines {
-		boxW = max(boxW, lipgloss.Width(l))
-	}
-	leftX := max(0, (termW-boxW)/2)
 	bgLines := strings.Split(bg, "\n")
-	startY := max(0, len(bgLines)-boxH-bottomMargin)
-	for i, bl := range boxLines {
-		y := startY + i
-		if y >= len(bgLines) {
-			break
-		}
-		bgLine := bgLines[y]
-		left := PadRight(ansi.Cut(bgLine, 0, leftX), leftX)
-		rightW := max(0, termW-leftX-boxW)
-		right := ansi.Cut(bgLine, leftX+boxW, termW)
-		if rw := lipgloss.Width(right); rw < rightW {
-			right = strings.Repeat(" ", rightW-rw) + right
-		}
-		bgLines[y] = left + PadRight(bl, boxW) + right
+	bgH := len(bgLines)
+	if termW <= 0 || bgH <= 0 {
+		return bg
 	}
-	return strings.Join(bgLines, "\n")
+	clipped := lipgloss.NewStyle().MaxWidth(termW).MaxHeight(bgH).Render(box)
+	boxW, boxH := lipgloss.Size(clipped)
+	leftX := max(0, (termW-boxW)/2)
+	startY := max(0, bgH-boxH-bottomMargin)
+	return lipgloss.NewCompositor(
+		lipgloss.NewLayer(bg),
+		lipgloss.NewLayer(clipped).X(leftX).Y(startY).Z(1),
+	).Render()
 }
 
 // RenderRepoMenu renders the centered [G] repository switcher overlay over bg.

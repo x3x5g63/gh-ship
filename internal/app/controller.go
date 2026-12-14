@@ -8,7 +8,7 @@ import (
 	"strings"
 	"time"
 
-	tea "github.com/charmbracelet/bubbletea"
+	tea "charm.land/bubbletea/v2"
 	"github.com/x3x5g63/gh-ship/internal/compare"
 	"github.com/x3x5g63/gh-ship/internal/estimate"
 	"github.com/x3x5g63/gh-ship/internal/failures"
@@ -33,6 +33,7 @@ type APIClient interface {
 	Get(ctx context.Context, path, etag string) (github.Response, error)
 	Post(ctx context.Context, path string, payload any) (github.Response, error)
 	Put(ctx context.Context, path string, payload any) (github.Response, error)
+	Delete(ctx context.Context, path string, payload any) (github.Response, error)
 	GraphQL(ctx context.Context, query string, variables map[string]any) (github.Response, error)
 }
 
@@ -193,6 +194,10 @@ type Controller struct {
 	PRDetailLoading    bool
 	PRDetailError      string
 	PRMutating         bool
+	RepoMeta           github.RepoMetadata
+	RepoMetaLoading    bool
+	RepoMetaError      string
+	repoMetaOf         string
 	Rerunning          bool
 	ConflictSession    *gitworktree.Session
 	ConflictBusy       bool
@@ -554,6 +559,12 @@ type currentUserMsg struct {
 	login string
 }
 
+type repoMetadataMsg struct {
+	repo string
+	meta github.RepoMetadata
+	err  error
+}
+
 // PollTickMsg triggers a scheduled background poll when its seq matches Controller.pollSeq.
 type PollTickMsg struct {
 	Seq int
@@ -731,6 +742,21 @@ func (c *Controller) HandleMsg(msg tea.Msg) (tea.Cmd, bool) {
 			cmds = append(cmds, c.FetchPRDetail(m.prNum))
 		}
 		return tea.Batch(cmds...), true
+
+	case repoMetadataMsg:
+		c.inFlight = max(0, c.inFlight-1)
+		c.RepoMetaLoading = false
+		if m.repo != c.Repo {
+			return nil, true
+		}
+		if m.err != nil {
+			c.RepoMetaError = m.err.Error()
+			return nil, true
+		}
+		c.RepoMeta = m.meta
+		c.RepoMetaError = ""
+		c.repoMetaOf = m.repo
+		return nil, true
 
 	case conflictPreparedMsg:
 		c.inFlight = max(0, c.inFlight-1)
