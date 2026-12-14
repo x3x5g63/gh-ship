@@ -639,9 +639,10 @@ func (m *Model) handleKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 
 	// Failure navigation (runs view) / Comment edit (prs view)
 	case "e":
-		if m.ctrl.View == app.ViewRuns {
+		switch m.ctrl.View {
+		case app.ViewRuns:
 			m.jumpToFailure(m.failureIndex + 1)
-		} else if m.ctrl.View == app.ViewPRs {
+		case app.ViewPRs:
 			m.openEditFocusedComment()
 			return m, nil
 		}
@@ -2650,7 +2651,7 @@ func (m *Model) renderFrame() string {
 			return view
 		}
 	}
-	if m.inlineModalOpen && !(m.prTab == PRTabFiles && m.diffFileIdx >= 0) {
+	if m.inlineModalOpen && (m.prTab != PRTabFiles || m.diffFileIdx < 0) {
 		if p, ok := m.ctrl.SelectedPRPipeline(); ok {
 			m.hits = m.hits[:0]
 			view, mr := RenderInlineCommentModal(bg, p, m.inlineTarget, m.inlineReplyThread, m.inlineCommentBody, m.inlineMode, m.ctrl.PRMutating, w, h)

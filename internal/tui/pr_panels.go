@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"image/color"
 	"strings"
 	"time"
 
@@ -266,7 +265,7 @@ func (m *Model) renderPRSummaryPanel(rect Rect, hits *[]Hitbox) string {
 
 	// Row 1: PR Title + concise lifecycle / readiness headline.
 	headline := lifecycle
-	var headColor color.Color = ColorDim
+	headColor := ColorDim
 	switch {
 	case p.PR.Mergeable == "CONFLICTING":
 		headline = "⚡ merge conflict"

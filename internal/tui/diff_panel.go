@@ -511,6 +511,11 @@ func (m *Model) buildPROverviewLines(p github.PRPipeline, width int) []string {
 	return lines
 }
 
+type diffCommentKey struct {
+	side string
+	line int
+}
+
 func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, width int) []diffVisualRow {
 	var rows []diffVisualRow
 	hdr := fmt.Sprintf(" %s (%s)  +%d -%d", f.Filename, f.Status, f.Additions, f.Deletions)
@@ -534,12 +539,7 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 
 	m.diffCursorIdx = clampInt(m.diffCursorIdx, 0, len(patchLines)-1)
 
-	// Index existing & draft comments for this file by (side, line).
-	type commentKey struct {
-		side string
-		line int
-	}
-	commentsByLine := make(map[commentKey][]github.PRComment)
+	commentsByLine := make(map[diffCommentKey][]github.PRComment)
 	var fileComments []github.PRComment
 	for _, cm := range m.ctrl.PRComments(p.PR.Number) {
 		if cm.Path == f.Filename {
@@ -551,7 +551,7 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 			if side == "" {
 				side = "RIGHT"
 			}
-			commentsByLine[commentKey{side: side, line: cm.Line}] = append(commentsByLine[commentKey{side: side, line: cm.Line}], cm)
+			commentsByLine[diffCommentKey{side: side, line: cm.Line}] = append(commentsByLine[diffCommentKey{side: side, line: cm.Line}], cm)
 		}
 	}
 	if len(fileComments) > 0 {
@@ -575,7 +575,7 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 			if side == "" {
 				side = "RIGHT"
 			}
-			commentsByLine[commentKey{side: side, line: cm.Line}] = append(commentsByLine[commentKey{side: side, line: cm.Line}], cm)
+			commentsByLine[diffCommentKey{side: side, line: cm.Line}] = append(commentsByLine[diffCommentKey{side: side, line: cm.Line}], cm)
 		}
 	}
 
@@ -668,11 +668,7 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 		}
 
 		if side, lineNum, ok := pl.CommentTarget(); ok {
-			var group []github.PRComment
-			for _, cm := range commentsByLine[commentKey{side: side, line: lineNum}] {
-				group = append(group, cm)
-			}
-			if len(group) > 0 {
+			if group := commentsByLine[diffCommentKey{side: side, line: lineNum}]; len(group) > 0 {
 				rows = append(rows, renderInlineThreadCards(pi, gutterW, textW, group)...)
 			}
 		}
@@ -692,17 +688,12 @@ func (m *Model) buildFilePatchVisualRows(p github.PRPipeline, f github.PRFile, w
 	return rows
 }
 
-type splitCommentKey struct {
-	side string
-	line int
-}
-
 func (m *Model) buildSplitPatchVisualRows(
-	p github.PRPipeline,
-	f github.PRFile,
+	_ github.PRPipeline,
+	_ github.PRFile,
 	patchLines []github.PatchLine,
 	codeLines [][]syntax.Token,
-	commentsByLine any,
+	commentsByLine map[diffCommentKey][]github.PRComment,
 	rangeLo, rangeHi, width int,
 ) []diffVisualRow {
 	type pair struct{ left, right int }
@@ -786,9 +777,6 @@ func (m *Model) buildSplitPatchVisualRows(
 		return PadRight(g+rendered, colW)
 	}
 
-	cmMap, _ := commentsByLine.(map[splitCommentKey][]github.PRComment)
-	_ = cmMap
-
 	for _, pr := range pairs {
 		leadIdx := pr.right
 		if leadIdx < 0 {
@@ -813,6 +801,21 @@ func (m *Model) buildSplitPatchVisualRows(
 		}
 		lineStr := renderSide(pr.left, false) + StyleDim.Render("│") + renderSide(pr.right, true)
 		rows = append(rows, diffVisualRow{patchIdx: leadIdx, rendered: lineStr})
+
+		if pr.left >= 0 && pr.left != pr.right {
+			if side, lineNum, ok := patchLines[pr.left].CommentTarget(); ok {
+				if group := commentsByLine[diffCommentKey{side: side, line: lineNum}]; len(group) > 0 {
+					rows = append(rows, renderInlineThreadCards(pr.left, 2, max(24, width-6), group)...)
+				}
+			}
+		}
+		if pr.right >= 0 {
+			if side, lineNum, ok := patchLines[pr.right].CommentTarget(); ok {
+				if group := commentsByLine[diffCommentKey{side: side, line: lineNum}]; len(group) > 0 {
+					rows = append(rows, renderInlineThreadCards(pr.right, 2, max(24, width-6), group)...)
+				}
+			}
+		}
 
 		if m.inlineModalOpen && m.prTab == PRTabFiles && (pr.left == m.diffCursorIdx || pr.right == m.diffCursorIdx) {
 			rows = append(rows, m.renderInlineComposeRows(leadIdx, 2, max(24, width-6))...)
